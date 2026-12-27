@@ -1,0 +1,199 @@
+// Secret keys, BIP340 signing, and the in-memory key signer. Ported from
+// ../nostr/keys.go, signature_libsecp256k1.go (the libsecp256k1 backend is
+// the only backend here), and keyer/plain.go (signing half; the NIP-44
+// cipher half lands in Phase 3).
+//
+// Secret handling: SecretKey is a non-Copy wrapper with a private field, so
+// key material only moves by explicit `move` or the `bytes()` copy accessor.
+// Temporary key material (decoded hex buffers, signing aux randomness) is
+// wiped through std.crypto.Secret. The signing aux randomness always comes
+// from the std.sys.Random service, never a fixed value.
+namespace nostr
+
+/// A secret key (32 bytes). Go `SecretKey`.
+pub struct SecretKey {
+    priv bytes: [u8; 32]
+}
+
+impl std.crypto.SecretStruct for SecretKey {}
+
+impl std.crypto.Wipe for SecretKey {
+    fn wipe_in_place(mut x: SecretKey) {
+        let s = std.crypto.Secret.new(x.bytes)
+        std.crypto.Secret.wipe(move s)
+        x.bytes = [0u8; 32]
+    }
+    fn wipe_blank() -> SecretKey {
+        SecretKey { bytes: [0u8; 32] }
+    }
+    fn wipe_transfer(mut src: SecretKey, mut dst: SecretKey) {
+        dst.bytes = src.bytes
+        src.bytes = [0u8; 32]
+    }
+}
+
+/// The secret key 1 (Go `KeyOne`), useful in tests.
+pub const KeyOne: SecretKey = SecretKey { bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8] }
+
+pub fn SecretKey.zero() -> SecretKey {
+    SecretKey { bytes: [0u8; 32] }
+}
+
+/// An explicit copy of the key bytes. This is the deliberate copy-out point;
+/// prefer signing operations that keep the key in place.
+pub fn SecretKey.bytes(sk: SecretKey) -> [u8; 32] {
+    sk.bytes
+}
+
+pub fn SecretKey.from_slice(bytes: [u8]) -> Option<SecretKey> {
+    if bytes.len() != 32u64 { return .None }
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { b[i] = bytes[i] }
+    .Some(SecretKey { bytes: b })
+}
+
+pub fn SecretKey.hex(sk: SecretKey) -> str {
+    std.enc.hex_str(sk.bytes)
+}
+
+/// Go `SecretKey.String()`: "sk::<hex>". Handle with care: this is key material.
+pub fn SecretKey.string(sk: SecretKey) -> str {
+    let s = "sk::"
+    s.push(sk.hex())
+    s
+}
+
+/// Zero the key bytes in place (via the std.crypto wipe machinery).
+pub fn SecretKey.wipe(mut sk: SecretKey) {
+    let s = std.crypto.Secret.new(sk.bytes)
+    std.crypto.Secret.wipe(move s)
+    sk.bytes = [0u8; 32]
+}
+
+/// The x-only public key for this secret, if it is a valid scalar
+/// (Go libsecp256k1 `keypair_create` accepts exactly 1 <= sk < n).
+pub fn SecretKey.public_key_opt(sk: SecretKey) -> Option<PubKey> needs { Shim } {
+    let out: [u8; 32] = [0u8; 32]
+    if Shim.pubkey(sk.bytes, mut out) == 1i32 {
+        .Some(PubKey { bytes: out })
+    } else {
+        .None
+    }
+}
+
+/// The x-only public key. Traps on an invalid secret key (the Go
+/// GetPublicKey dereferences a nil key in that case).
+pub fn SecretKey.public_key(sk: SecretKey) -> PubKey needs { Shim } {
+    match sk.public_key_opt() {
+        .Some(pk) => pk,
+        .None => { assert false; ZeroPK }
+    }
+}
+
+pub fn SecretKey.is_valid(sk: SecretKey) -> bool needs { Shim } {
+    sk.public_key_opt() is .Some(_)
+}
+
+/// Parse a secret key from hex (Go `SecretKeyFromHex`): shorter strings are
+/// left-padded with zero hex digits, longer than 64 chars is an error, and
+/// the result must be a valid scalar. The decoded buffer is wiped.
+pub fn SecretKey.from_hex(s: str) -> SecretKey needs { Shim } fails { std.Malformed } {
+    if s.len() > 64u64 { fail std.Malformed { at: 0 } }
+    let pb = std.bytes.Bytes.new()
+    let pad_count = 64u64 - s.len()
+    for _ in 0..pad_count { pb.push_byte(48u8) }
+    pb.push_str(s)
+    let padded = pb.to_str()?
+    let v = std.enc.hex_decode_vec(padded)?
+    let sk_opt = SecretKey.from_slice(v)
+    let wiped = std.crypto.Secret.new(move v)
+    std.crypto.Secret.wipe(move wiped)
+    let sk = match sk_opt {
+        .Some(k) => k,
+        .None => fail std.Malformed { at: 0 },
+    }
+    if sk.public_key_opt() is .None {
+        fail std.Malformed { at: 0 }
+    }
+    sk
+}
+
+pub fn SecretKey.must_from_hex(s: str) -> SecretKey needs { Shim } {
+    try { SecretKey.from_hex(s)? } catch {
+        std.Malformed { .. } => { assert false; SecretKey.zero() }
+    }
+}
+
+/// Generate a random secret key (Go `Generate`): draws from the Random
+/// service until a valid scalar is found; rejected candidates are wiped.
+pub fn SecretKey.generate() -> SecretKey needs { Shim, std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let v = std.sys.Random.bytes(32u64)?
+        let cand = SecretKey.from_slice(v)
+        let wiped = std.crypto.Secret.new(move v)
+        std.crypto.Secret.wipe(move wiped)
+        if cand is .Some(sk) {
+            if sk.public_key_opt() is .Some(_) {
+                return sk
+            }
+            sk.wipe()
+        }
+    }
+}
+
+/// Whether `pk` is a valid x-only pubkey (Go `schnorr.ParsePubKey`):
+/// x < p and x^3+7 is a quadratic residue, checked by libsecp256k1.
+pub fn PubKey.is_valid(pk: PubKey) -> bool needs { Shim } {
+    Shim.pubkey_parse(pk.bytes) == 1i32
+}
+
+/// Parse a pubkey from hex with point validation (Go `PubKeyFromHex`).
+/// The lenient Phase 1 `PubKey.from_hex` (Go `PubKeyFromHexCheap`) remains
+/// for JSON decoding paths, which in Go also skip point validation.
+pub fn PubKey.from_hex_checked(s: str) -> PubKey needs { Shim } fails { std.Malformed } {
+    let pk = PubKey.from_hex(s)?
+    if !pk.is_valid() {
+        fail std.Malformed { at: 0 }
+    }
+    pk
+}
+
+/// BIP340 Schnorr signing with caller-supplied aux randomness (Go
+/// `schnorrsig_sign32` via the shim). The aux bytes must be freshly random
+/// for real signatures — prefer Event.sign, which draws them from the
+/// Random service. Returns None for an invalid secret key.
+pub fn schnorr_sign(msg32: [u8; 32], sk: SecretKey, aux32: [u8; 32]) -> Option<Sig> needs { Shim } {
+    let sig_b: [u8; 64] = [0u8; 64]
+    if Shim.sign(msg32, sk.bytes, aux32, mut sig_b) == 1i32 {
+        .Some(Sig { bytes: sig_b })
+    } else {
+        .None
+    }
+}
+
+/// BIP340 Schnorr verification (Go `verifySchnorr` in the libsecp backend).
+pub fn schnorr_verify(msg32: [u8; 32], sig: Sig, pk: PubKey) -> bool needs { Shim } {
+    Shim.verify(sig.bytes, msg32, pk.bytes) == 1i32
+}
+
+/// An in-memory signer holding a secret key (Go `keyer.KeySigner`, signing
+/// half). Construct with `move` to transfer ownership of the key.
+pub struct KeySigner {
+    priv secret: SecretKey
+}
+
+pub fn KeySigner.new(move secret: SecretKey) -> KeySigner {
+    KeySigner { secret }
+}
+
+pub fn KeySigner.public_key(ks: KeySigner) -> PubKey needs { Shim } {
+    ks.secret.public_key()
+}
+
+pub fn KeySigner.sign_event(ks: KeySigner, mut evt: Event) -> () needs { Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    evt.sign(ks.secret)?
+}
+
+pub fn KeySigner.wipe(mut ks: KeySigner) {
+    ks.secret.wipe()
+}

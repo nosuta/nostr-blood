@@ -1,0 +1,399 @@
+// NIP-19 bech32 identifiers (npub/nsec/note/nprofile/nevent/naddr),
+// including the BIP-173 bech32 codec (no length limit, as in Go's
+// bech32.DecodeNoLimit). Ported from ../nostr/nip19/.
+namespace nostr.nip19
+
+/// The decoded value of a bech32 string, by prefix.
+pub enum Decoded {
+    Npub(nostr.PubKey),
+    Nsec(nostr.SecretKey),
+    Note(nostr.ID),
+    Nprofile(nostr.ProfilePointer),
+    Nevent(nostr.EventPointer),
+    Naddr(nostr.EntityPointer),
+}
+
+const TLV_DEFAULT: u8 = 0u8
+const TLV_RELAY: u8 = 1u8
+const TLV_AUTHOR: u8 = 2u8
+const TLV_KIND: u8 = 3u8
+
+const BECH32_ALPHABET: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+const BECH32_GEN_0: u32 = 0x3b6a57b2u32
+const BECH32_GEN_1: u32 = 0x26508e6du32
+const BECH32_GEN_2: u32 = 0x1ea119fau32
+const BECH32_GEN_3: u32 = 0x3d4233ddu32
+const BECH32_GEN_4: u32 = 0x2a1462b3u32
+
+/// Decode a bech32 string (Go `nip19.Decode`). Fails Malformed on bad
+/// checksum/format, wrong payload sizes, and incomplete TLV payloads.
+pub fn decode(code: str) -> (str, Decoded) fails { std.Malformed } {
+    let (prefix, bits5) = bech32_decode(code)?
+    let data = match convert_bits(bits5, 5u32, 8u32, false) {
+        .Some(d) => d,
+        .None => fail std.Malformed { at: 0 },
+    }
+    match prefix {
+        "nsec" => {
+            if data.len() != 32u64 { fail std.Malformed { at: 0 } }
+            match nostr.SecretKey.from_slice(data) {
+                .Some(sk) => (prefix, .Nsec(sk)),
+                .None => fail std.Malformed { at: 0 },
+            }
+        }
+        "note" => {
+            if data.len() != 32u64 { fail std.Malformed { at: 0 } }
+            match nostr.ID.from_slice(data) {
+                .Some(id) => (prefix, .Note(id)),
+                .None => fail std.Malformed { at: 0 },
+            }
+        }
+        "npub" => {
+            if data.len() != 32u64 { fail std.Malformed { at: 0 } }
+            match nostr.PubKey.from_slice(data) {
+                .Some(pk) => (prefix, .Npub(pk)),
+                .None => fail std.Malformed { at: 0 },
+            }
+        }
+        "nprofile" => (prefix, .Nprofile(decode_nprofile(data)?)),
+        "nevent" => (prefix, .Nevent(decode_nevent(data)?)),
+        "naddr" => (prefix, .Naddr(decode_naddr(data)?)),
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+priv fn decode_nprofile(data: Vec<u8>) -> nostr.ProfilePointer fails { std.Malformed } {
+    let result = nostr.ProfilePointer { pubkey: nostr.ZeroPK, relays: [] }
+    let curr: u64 = 0u64
+    loop {
+        let entry = tlv_at(data, curr)
+        if entry is .None { break }
+        if entry is .Some(e) {
+            let (t, v) = e
+            match t {
+                TLV_DEFAULT => {
+                    if v.len() != 32u64 { fail std.Malformed { at: 0 } }
+                    match nostr.PubKey.from_slice(v) {
+                        .Some(pk) => { result.pubkey = pk },
+                        .None => fail std.Malformed { at: 0 },
+                    }
+                }
+                TLV_RELAY => { result.relays.push(std.text.from_utf8_slice(v)?) },
+                _ => {},
+            }
+            curr += 2u64 + v.len()
+        }
+    }
+    if result.pubkey == nostr.ZeroPK { fail std.Malformed { at: 0 } }
+    result
+}
+
+priv fn decode_nevent(data: Vec<u8>) -> nostr.EventPointer fails { std.Malformed } {
+    let result = nostr.EventPointer { id: nostr.ZeroID, relays: [], author: nostr.ZeroPK, kind: nostr.ZeroKind }
+    let curr: u64 = 0u64
+    loop {
+        let entry = tlv_at(data, curr)
+        if entry is .None { break }
+        if entry is .Some(e) {
+            let (t, v) = e
+            match t {
+                TLV_DEFAULT => {
+                    if v.len() != 32u64 { fail std.Malformed { at: 0 } }
+                    match nostr.ID.from_slice(v) {
+                        .Some(id) => { result.id = id },
+                        .None => fail std.Malformed { at: 0 },
+                    }
+                }
+                TLV_RELAY => { result.relays.push(std.text.from_utf8_slice(v)?) },
+                TLV_AUTHOR => {
+                    if v.len() != 32u64 { fail std.Malformed { at: 0 } }
+                    match nostr.PubKey.from_slice(v) {
+                        .Some(pk) => { result.author = pk },
+                        .None => fail std.Malformed { at: 0 },
+                    }
+                }
+                TLV_KIND => {
+                    if v.len() != 4u64 { fail std.Malformed { at: 0 } }
+                    result.kind = kind_from_tlv(v)
+                }
+                _ => {},
+            }
+            curr += 2u64 + v.len()
+        }
+    }
+    if result.id == nostr.ZeroID { fail std.Malformed { at: 0 } }
+    result
+}
+
+priv fn decode_naddr(data: Vec<u8>) -> nostr.EntityPointer fails { std.Malformed } {
+    let result = nostr.EntityPointer { pubkey: nostr.ZeroPK, kind: nostr.ZeroKind, identifier: "", relays: [] }
+    let has_identifier = false
+    let curr: u64 = 0u64
+    loop {
+        let entry = tlv_at(data, curr)
+        if entry is .None { break }
+        if entry is .Some(e) {
+            let (t, v) = e
+            match t {
+                TLV_DEFAULT => {
+                    result.identifier = std.text.from_utf8_slice(v)?
+                    has_identifier = true
+                }
+                TLV_RELAY => { result.relays.push(std.text.from_utf8_slice(v)?) },
+                TLV_AUTHOR => {
+                    if v.len() != 32u64 { fail std.Malformed { at: 0 } }
+                    match nostr.PubKey.from_slice(v) {
+                        .Some(pk) => { result.pubkey = pk },
+                        .None => fail std.Malformed { at: 0 },
+                    }
+                }
+                TLV_KIND => {
+                    if v.len() < 4u64 { fail std.Malformed { at: 0 } }
+                    result.kind = kind_from_tlv(v)
+                }
+                _ => {},
+            }
+            curr += 2u64 + v.len()
+        }
+    }
+    if result.kind.v == 0u16 || !has_identifier || result.pubkey == nostr.ZeroPK {
+        fail std.Malformed { at: 0 }
+    }
+    result
+}
+
+priv fn kind_from_tlv(v: [u8]) -> nostr.Kind {
+    let n: u32 = (v[0u64].to_u32() << 24u32) | (v[1u64].to_u32() << 16u32) | (v[2u64].to_u32() << 8u32) | v[3u64].to_u32()
+    nostr.Kind { v: n.to_u16() }
+}
+
+/// The TLV entry at `curr`, or None when the data ends or is truncated
+/// (Go `readTLVEntry` returning a nil value).
+priv fn tlv_at(data: Vec<u8>, curr: u64) -> Option<(u8, [u8])> {
+    if curr + 2u64 > data.len() { return .None }
+    let lenv = data[curr + 1u64].to_u64()
+    if curr + 2u64 + lenv > data.len() { return .None }
+    .Some((data[curr], data.view_of()[curr + 2u64..curr + 2u64 + lenv]))
+}
+
+priv fn write_tlv(mut buf: std.bytes.Bytes, typ: u8, value: [u8]) {
+    buf.push_byte(typ)
+    buf.push_byte(value.len().to_u8())
+    buf.push_bytes(value)
+}
+
+pub fn encode_nsec(sk: nostr.SecretKey) -> str {
+    encode_bech32("nsec", sk.bytes())
+}
+
+pub fn encode_npub(pk: nostr.PubKey) -> str {
+    encode_bech32("npub", pk.bytes)
+}
+
+pub fn encode_nprofile(pk: nostr.PubKey, relays: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.new()
+    write_tlv(mut buf, TLV_DEFAULT, pk.bytes)
+    for url in relays {
+        let b: [u8] = url
+        write_tlv(mut buf, TLV_RELAY, b)
+    }
+    encode_bech32("nprofile", buf.view_of())
+}
+
+pub fn encode_nevent(id: nostr.ID, relays: Vec<str>, author: nostr.PubKey) -> str {
+    let buf = std.bytes.Bytes.new()
+    write_tlv(mut buf, TLV_DEFAULT, id.bytes)
+    for url in relays {
+        let b: [u8] = url
+        write_tlv(mut buf, TLV_RELAY, b)
+    }
+    if author != nostr.ZeroPK {
+        write_tlv(mut buf, TLV_AUTHOR, author.bytes)
+    }
+    encode_bech32("nevent", buf.view_of())
+}
+
+pub fn encode_naddr(pk: nostr.PubKey, kind: nostr.Kind, identifier: str, relays: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.new()
+    let idb: [u8] = identifier
+    write_tlv(mut buf, TLV_DEFAULT, idb)
+    for url in relays {
+        let b: [u8] = url
+        write_tlv(mut buf, TLV_RELAY, b)
+    }
+    write_tlv(mut buf, TLV_AUTHOR, pk.bytes)
+    let kv = kind.v.to_u32()
+    write_tlv(mut buf, TLV_KIND, [(kv >> 24u32).to_u8(), (kv >> 16u32).to_u8(), (kv >> 8u32).to_u8(), kv.to_u8()])
+    encode_bech32("naddr", buf.view_of())
+}
+
+/// Encode any pointer (Go `nip19.EncodePointer`): a profile pointer with
+/// no relays encodes as npub, otherwise nprofile.
+pub fn encode_pointer(p: nostr.Pointer) -> str {
+    match p {
+        .Profile(pp) => {
+            if pp.relays.is_empty() {
+                encode_npub(pp.pubkey)
+            } else {
+                encode_nprofile(pp.pubkey, pp.relays)
+            }
+        }
+        .Event(ep) => encode_nevent(ep.id, ep.relays, ep.author),
+        .Entity(ep) => encode_naddr(ep.pubkey, ep.kind, ep.identifier, ep.relays),
+    }
+}
+
+/// Decode to a pointer (Go `nip19.ToPointer`). nsec is not a pointer and fails.
+pub fn to_pointer(code: str) -> nostr.Pointer fails { std.Malformed } {
+    let (_, decoded) = decode(code)?
+    match decoded {
+        .Npub(pk) => .Profile(nostr.ProfilePointer { pubkey: pk, relays: [] }),
+        .Nprofile(pp) => .Profile(pp),
+        .Nevent(ep) => .Event(ep),
+        .Note(id) => .Event(nostr.EventPointer { id, relays: [], author: nostr.ZeroPK, kind: nostr.ZeroKind }),
+        .Naddr(ep) => .Entity(ep),
+        .Nsec(_) => fail std.Malformed { at: 0 },
+    }
+}
+
+// --- bech32 codec (BIP-173, no length limit) ---
+
+priv fn encode_bech32(hrp: str, data8: [u8]) -> str {
+    let bits5 = match convert_bits(data8, 8u32, 5u32, true) {
+        .Some(d) => d,
+        .None => return "",
+    }
+    let values = bits5.clone()
+    values.push_bytes(bech32_create_checksum(hrp, bits5))
+    let out = std.bytes.Bytes.new()
+    out.push_str(hrp)
+    out.push_byte(49u8)
+    let alphabet: [u8] = BECH32_ALPHABET
+    for v in values {
+        out.push_byte(alphabet[v.to_u64()])
+    }
+    bytes_ascii_str(out)
+}
+
+priv fn bech32_decode(s: str) -> (str, Vec<u8>) fails { std.Malformed } {
+    let b: [u8] = s
+    if b.len() < 8u64 { fail std.Malformed { at: 0 } }
+    let has_lower = false
+    let has_upper = false
+    let lower: Vec<u8> = []
+    for c in b {
+        if c < 33u8 || c > 126u8 { fail std.Malformed { at: 0 } }
+        if c >= 97u8 && c <= 122u8 { has_lower = true }
+        if c >= 65u8 && c <= 90u8 { has_upper = true }
+        if c >= 65u8 && c <= 90u8 {
+            lower.push(c + 32u8)
+        } else {
+            lower.push(c)
+        }
+    }
+    if has_lower && has_upper { fail std.Malformed { at: 0 } }
+    let pos: u64 = lower.len()
+    let i: u64 = lower.len()
+    while i > 0u64 {
+        if lower[i - 1u64] == 49u8 {
+            pos = i - 1u64
+            break
+        }
+        i -= 1u64
+    }
+    if pos >= lower.len() || pos == 0u64 || pos + 7u64 > lower.len() {
+        fail std.Malformed { at: 0 }
+    }
+    let values: Vec<u8> = []
+    for idx in pos + 1u64..lower.len() {
+        let v = bech32_char_value(lower[idx])
+        if v == 255u8 { fail std.Malformed { at: 0 } }
+        values.push(v)
+    }
+    let check = bech32_hrp_expand(lower.view_of()[0..pos])
+    check.push_bytes(values.view_of())
+    if bech32_polymod(check.view_of()) != 1u32 {
+        fail std.Malformed { at: 0 }
+    }
+    let hrp = std.text.from_utf8_slice(lower.view_of()[0..pos])?
+    (hrp, values.slice(0u64, values.len() - 6u64))
+}
+
+priv fn bech32_char_value(c: u8) -> u8 {
+    let alphabet: [u8] = BECH32_ALPHABET
+    for i in 0..alphabet.len() {
+        if alphabet[i] == c { return i.to_u8() }
+    }
+    255u8
+}
+
+priv fn bech32_hrp_expand(hrp: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in hrp {
+        out.push((c >> 5u8))
+    }
+    out.push(0u8)
+    for c in hrp {
+        out.push(c & 31u8)
+    }
+    out
+}
+
+priv fn bech32_create_checksum(hrp: str, data5: [u8]) -> Vec<u8> {
+    let hb: [u8] = hrp
+    let values = bech32_hrp_expand(hb)
+    values.push_bytes(data5)
+    values.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let polymod = bech32_polymod(values.view_of()) ^ 1u32
+    let out: Vec<u8> = []
+    for i in 0..6u64 {
+        out.push(((polymod >> ((5u32 - i.to_u32()) * 5u32)) & 31u32).to_u8())
+    }
+    out
+}
+
+priv fn bech32_polymod(values: [u8]) -> u32 {
+    let chk: u32 = 1u32
+    for v in values {
+        let top = chk >> 25u32
+        chk = ((chk & 0x1ffffffu32) << 5u32) ^ v.to_u32()
+        if ((top >> 0u32) & 1u32) == 1u32 { chk = chk ^ BECH32_GEN_0 }
+        if ((top >> 1u32) & 1u32) == 1u32 { chk = chk ^ BECH32_GEN_1 }
+        if ((top >> 2u32) & 1u32) == 1u32 { chk = chk ^ BECH32_GEN_2 }
+        if ((top >> 3u32) & 1u32) == 1u32 { chk = chk ^ BECH32_GEN_3 }
+        if ((top >> 4u32) & 1u32) == 1u32 { chk = chk ^ BECH32_GEN_4 }
+    }
+    chk
+}
+
+priv fn convert_bits(data: [u8], from_bits: u32, to_bits: u32, pad: bool) -> Option<Vec<u8>> {
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    let ret: Vec<u8> = []
+    let maxv: u32 = (1u32 << to_bits) - 1u32
+    let max_acc: u32 = (1u32 << (from_bits + to_bits - 1u32)) - 1u32
+    for v in data {
+        let value = v.to_u32()
+        if (value >> from_bits) != 0u32 { return .None }
+        acc = ((acc << from_bits) | value) & max_acc
+        bits += from_bits
+        while bits >= to_bits {
+            bits -= to_bits
+            ret.push(((acc >> bits) & maxv).to_u8())
+        }
+    }
+    if pad {
+        if bits > 0u32 {
+            ret.push(((acc << (to_bits - bits)) & maxv).to_u8())
+        }
+    } else if bits >= from_bits || ((acc << (to_bits - bits)) & maxv) != 0u32 {
+        return .None
+    }
+    .Some(ret)
+}
+
+priv fn bytes_ascii_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}

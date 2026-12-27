@@ -90,6 +90,31 @@ pub fn Event.verify_id_and_signature(evt: Event) -> bool needs { Shim } {
     Shim.verify(evt.sig.bytes, hash, evt.pubkey.bytes) == 1i32
 }
 
+/// Sign the event with `sk` (Go `Event.Sign`): sets pubkey, ID and sig.
+/// The Schnorr aux randomness is drawn from the Random service and wiped
+/// after use. Fails Malformed for an invalid secret key.
+pub fn Event.sign(mut evt: Event, sk: SecretKey) -> () needs { Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let pk = match sk.public_key_opt() {
+        .Some(p) => p,
+        .None => fail std.Malformed { at: 0 },
+    }
+    evt.pubkey = pk
+    let hash: [u8; 32] = std.crypto.sha256(evt.serialize())
+    let aux_vec = std.sys.Random.bytes(32u64)?
+    if aux_vec.len() != 32u64 { fail std.Malformed { at: 0 } }
+    let aux: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { aux[i] = aux_vec[i] }
+    let wiped = std.crypto.Secret.new(move aux_vec)
+    std.crypto.Secret.wipe(move wiped)
+    let sig = match schnorr_sign(hash, sk, aux) {
+        .Some(sg) => sg,
+        .None => fail std.Malformed { at: 0 },
+    }
+    aux = [0u8; 32]
+    evt.id = ID { bytes: hash }
+    evt.sig = sig
+}
+
 /// The Go easyjson event encoding (Go `Event.String()` / MarshalJSON).
 pub fn Event.to_json(evt: Event) -> str {
     let out = std.bytes.Bytes.with_capacity(128u64 + evt.content.len())

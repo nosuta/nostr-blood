@@ -1,0 +1,125 @@
+// Ported from ../nostr/nip19/nip19_test.go.
+namespace nostr.nip19
+
+test "encode npub" {
+    let npub = encode_npub(nostr.PubKey.must_from_hex("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"))
+    assert npub == "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+}
+
+test "encode nsec" {
+    let sk = nostr.SecretKey.from_slice(nostr.hex_decode("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")?) ?? nostr.SecretKey.zero()
+    assert encode_nsec(sk) == "nsec180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsgyumg0"
+}
+
+test "decode npub and bad checksum" {
+    let (prefix, decoded) = decode("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6")?
+    assert prefix == "npub"
+    if decoded is .Npub(pk) {
+        assert pk == nostr.PubKey.must_from_hex("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")
+    } else {
+        assert false
+    }
+    let rejected: bool = try { decode("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w4")?; false } catch { std.Malformed { .. } => true }
+    assert rejected
+}
+
+test "decode nprofile" {
+    let (prefix, decoded) = decode("nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p")?
+    assert prefix == "nprofile"
+    if decoded is .Nprofile(pp) {
+        assert pp.pubkey == nostr.PubKey.must_from_hex("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")
+        assert pp.relays.len() == 2u64
+        assert pp.relays[0] == "wss://r.x.com"
+        assert pp.relays[1] == "wss://djbas.sadkb.com"
+    } else {
+        assert false
+    }
+    let (_, decoded2) = decode("nprofile1qqsw3dy8cpumpanud9dwd3xz254y0uu2m739x0x9jf4a9sgzjshaedcpr4mhxue69uhkummnw3ez6ur4vgh8wetvd3hhyer9wghxuet5qyw8wumn8ghj7mn0wd68yttjv4kxz7fww4h8get5dpezumt9qyvhwumn8ghj7un9d3shjetj9enxjct5dfskvtnrdakstl69hg")?
+    if decoded2 is .Nprofile(pp) {
+        assert pp.pubkey == nostr.PubKey.must_from_hex("e8b487c079b0f67c695ae6c4c2552a47f38adfa2533cc5926bd2c102942fdcb7")
+        assert pp.relays.len() == 3u64
+        assert pp.relays[0] == "wss://nostr-pub.wellorder.net"
+        assert pp.relays[1] == "wss://nostr-relay.untethr.me"
+    } else {
+        assert false
+    }
+}
+
+test "encode nprofile" {
+    let got = encode_nprofile(
+        nostr.PubKey.must_from_hex("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"),
+        ["wss://r.x.com", "wss://djbas.sadkb.com"],
+    )
+    assert got == "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p"
+}
+
+test "encode decode naddr" {
+    let naddr = encode_naddr(
+        nostr.PubKey.must_from_hex("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"),
+        nostr.KindArticle,
+        "banana",
+        ["wss://relay.nostr.example.mydomain.example.com", "wss://nostr.banana.com"],
+    )
+    assert naddr == "naddr1qqrxyctwv9hxzqfwwaehxw309aex2mrp0yhxummnw3ezuetcv9khqmr99ekhjer0d4skjm3wv4uxzmtsd3jjucm0d5q3vamnwvaz7tmwdaehgu3wvfskuctwvyhxxmmdqgsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8grqsqqqa28a3lkds"
+    let (prefix, decoded) = decode(naddr)?
+    assert prefix == "naddr"
+    if decoded is .Naddr(ep) {
+        assert ep.pubkey == nostr.PubKey.must_from_hex("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")
+        assert ep.kind == nostr.KindArticle
+        assert ep.identifier == "banana"
+        assert ep.relays[0] == "wss://relay.nostr.example.mydomain.example.com"
+        assert ep.relays[1] == "wss://nostr.banana.com"
+    } else {
+        assert false
+    }
+}
+
+test "decode naddr without relays" {
+    let (prefix, decoded) = decode("naddr1qq98yetxv4ex2mnrv4esygrl54h466tz4v0re4pyuavvxqptsejl0vxcmnhfl60z3rth2xkpjspsgqqqw4rsf34vl5")?
+    assert prefix == "naddr"
+    if decoded is .Naddr(ep) {
+        assert ep.pubkey == nostr.PubKey.must_from_hex("7fa56f5d6962ab1e3cd424e758c3002b8665f7b0d8dcee9fe9e288d7751ac194")
+        assert ep.kind == nostr.KindArticle
+        assert ep.identifier == "references"
+        assert ep.relays.is_empty()
+    } else {
+        assert false
+    }
+}
+
+test "encode decode nevent" {
+    let nevent = encode_nevent(
+        nostr.ID.must_from_hex("45326f5d6962ab1e3cd424e758c3002b8665f7b0d8dcee9fe9e288d7751ac194"),
+        ["wss://banana.com"],
+        nostr.PubKey.must_from_hex("7fa56f5d6962ab1e3cd424e758c3002b8665f7b0d8dcee9fe9e288d7751abb88"),
+    )
+    assert nevent == "nevent1qqsy2vn0t45k92c78n2zfe6ccvqzhpn977cd3h8wnl579zxhw5dvr9qpzpmhxue69uhkyctwv9hxztnrdaksygrl54h466tz4v0re4pyuavvxqptsejl0vxcmnhfl60z3rth2x4m3q04ndyp"
+    let (prefix, decoded) = decode(nevent)?
+    assert prefix == "nevent"
+    if decoded is .Nevent(ep) {
+        assert ep.author == nostr.PubKey.must_from_hex("7fa56f5d6962ab1e3cd424e758c3002b8665f7b0d8dcee9fe9e288d7751abb88")
+        assert ep.id == nostr.ID.must_from_hex("45326f5d6962ab1e3cd424e758c3002b8665f7b0d8dcee9fe9e288d7751ac194")
+        assert ep.relays.len() == 1u64
+        assert ep.relays[0] == "wss://banana.com"
+    } else {
+        assert false
+    }
+}
+
+test "fail decode badly formatted pubkey nevent" {
+    let rejected: bool = try { decode("nevent1qqsgaj0la08u0vl2ecmlmrg4xl0vjcz647yx7jgvgzfr566ael4hmjgpp4mhxue69uhhjctzw5hx6egzgqurswpc8qurswpexq6rjvm9xp3nvcfkv56xzv35v9jnxve389snqephve3n2wf4vdsnxepcv56kxct9xyunjdf5v5cnzveexqcrsepnk6yu5r")?; false } catch { std.Malformed { .. } => true }
+    assert rejected
+}
+
+test "pointer encode decode" {
+    let pk = nostr.PubKey.must_from_hex("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")
+    let profile = nostr.Pointer.Profile(nostr.ProfilePointer { pubkey: pk, relays: [] })
+    assert encode_pointer(profile) == "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+    let back = to_pointer("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6")?
+    assert back == profile
+    let note_id = nostr.ID.must_from_hex("dc90c95f09947507c1044e8f48bcf6350aa6bff1507dd4acfc755b9239b5c962")
+    let ev_ptr = nostr.Pointer.Event(nostr.EventPointer { id: note_id, relays: [], author: nostr.ZeroPK, kind: nostr.ZeroKind })
+    // note1... round trip through decode (Go has no EncodeNote)
+    let enc = encode_nevent(note_id, [], nostr.ZeroPK)
+    assert to_pointer(enc)? == ev_ptr
+}

@@ -1,0 +1,98 @@
+// NIP-13 proof of work. Ported from ../nostr/nip13/nip13.go.
+//
+// Go's DoWork races one goroutine per CPU; here the search is a single
+// cooperative loop from nonce 0 upward (the same nonce space, deterministic
+// rather than racy), checking the deadline every 10000 attempts like Go.
+namespace nostr.nip13
+
+/// DoWork failures (Go `ErrMissingPubKey` / `ErrGenerateTimeout`).
+@derive(Eq, Copy)
+pub enum PowError {
+    MissingPubKey,
+    Timeout,
+}
+
+/// The number of leading zero bits in an event ID (Go `Difficulty`).
+pub fn difficulty(id: nostr.ID) -> i64 {
+    let zeros: i64 = 0i64
+    let done = false
+    for byte in id.bytes {
+        if done { break }
+        if byte == 0u8 {
+            zeros += 8i64
+            continue
+        }
+        let v = byte.to_u32()
+        let k: u64 = 0u64
+        while k < 8u64 {
+            if ((v >> (7u32 - k.to_u32())) & 1u32) == 0u32 {
+                zeros += 1i64
+                k += 1u64
+            } else {
+                done = true
+                break
+            }
+        }
+    }
+    zeros
+}
+
+/// Whether the ID demonstrates at least `min_difficulty` proof of work
+/// (Go `Check`, returning the bool instead of ErrDifficultyTooLow).
+pub fn check_difficulty(id: nostr.ID, min_difficulty: i64) -> bool {
+    difficulty(id) >= min_difficulty
+}
+
+/// The work committed to by the event's nonce tag, capped by the actual
+/// difficulty of its ID (Go `CommittedDifficulty`).
+pub fn committed_difficulty(event: nostr.Event) -> i64 {
+    let work: i64 = 0i64
+    if event.tags.find("nonce") is .Some(tag) {
+        if tag.items.len() >= 3u64 {
+            work = difficulty(event.id)
+            let target = parse_target(tag.items[2].clone())
+            if target <= work {
+                work = target
+            } else {
+                work = 0i64
+            }
+        }
+    }
+    work
+}
+
+priv fn parse_target(s: str) -> i64 {
+    try { std.num.parse_i64(s)? } catch {
+        std.Malformed { .. } => 0i64,
+        std.Overflow { .. } => 0i64,
+    }
+}
+
+/// Search for a nonce tag giving the event at least `target` leading zero
+/// ID bits (Go `DoWork`). A timeout with `ns <= 0` means no deadline.
+pub fn do_work(event: nostr.Event, target: i64, timeout: std.time.Duration) -> nostr.Tag needs { std.sys.Clock } fails { PowError } {
+    if event.pubkey == nostr.ZeroPK {
+        fail PowError.MissingPubKey
+    }
+    let timer = std.time.Timer.start()
+    let evt = event.clone()
+    let target_s = ""
+    target_s.push_i64(target)
+    evt.tags.items.push(nostr.Tag { items: ["nonce", "0", target_s.clone()] })
+    let nonce: u64 = 0u64
+    loop {
+        for _ in 0..10000u64 {
+            let nonce_s = ""
+            nonce_s.push_u64(nonce)
+            let last = evt.tags.items.len() - 1u64
+            evt.tags.items[last].items[1] = nonce_s
+            if difficulty(evt.get_id()) >= target {
+                return evt.tags.items[last].clone()
+            }
+            nonce += 1u64
+        }
+        if timeout.ns > 0i64 && timer.elapsed_ns() >= timeout.ns.to_u64() {
+            fail PowError.Timeout
+        }
+    }
+}

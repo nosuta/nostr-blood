@@ -187,3 +187,44 @@ pub fn EntityPointer.as_tag(p: EntityPointer) -> Tag {
         Tag { items: ["a", p.as_tag_reference()] }
     }
 }
+
+/// A pointer to a profile, an event, or an entity (addressable event).
+/// Blood replacement for Go's `Pointer` interface.
+@derive(Eq, std.Hash)
+pub enum Pointer {
+    Profile(ProfilePointer),
+    Event(EventPointer),
+    Entity(EntityPointer),
+}
+
+pub fn Pointer.matches_event(p: Pointer, evt: Event) -> bool {
+    match p {
+        .Profile(pp) => pp.matches_event(evt),
+        .Event(ep) => ep.matches_event(evt),
+        .Entity(ep) => ep.matches_event(evt),
+    }
+}
+
+pub fn Pointer.as_tag(p: Pointer) -> Tag {
+    match p {
+        .Profile(pp) => pp.as_tag(),
+        .Event(ep) => ep.as_tag(),
+        .Entity(ep) => ep.as_tag(),
+    }
+}
+
+pub fn Pointer.as_filter(p: Pointer) -> Filter {
+    match p {
+        .Profile(pp) => pp.as_filter(),
+        .Event(ep) => ep.as_filter(),
+        .Entity(ep) => ep.as_filter(),
+    }
+}
+
+pub fn Pointer.as_tag_reference(p: Pointer) -> str {
+    match p {
+        .Profile(pp) => pp.as_tag_reference(),
+        .Event(ep) => ep.as_tag_reference(),
+        .Entity(ep) => ep.as_tag_reference(),
+    }
+}

@@ -1,8 +1,11 @@
 Package {
     name: "nostr"
-    toolchain: "0.0.25"
+    // No `toolchain:` here: when this package is a member of the
+    // common-ancestor workspace (../workspace.blood), the pin is
+    // root-only and lives there. Standalone checkouts without that
+    // workspace run unpinned.
     ffi: Ffi {
-        symbols: ["shim_pubkey", "shim_schnorr_sign", "shim_schnorr_verify", "spike_check"]
+        symbols: ["shim_pubkey", "shim_pubkey_parse", "shim_schnorr_sign", "shim_schnorr_verify", "spike_check"]
         common: Link {
             c_sources: [
                 "csrc/shim.c",

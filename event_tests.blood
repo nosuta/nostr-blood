@@ -1,5 +1,4 @@
-// Ported from ../nostr/event_test.go. The Sign/Generate parts of
-// TestIDCheck wait for Phase 2 (keys); ID assignment is exercised directly.
+// Ported from ../nostr/event_test.go.
 namespace nostr
 
 test "event parsing and verifying" {
@@ -65,21 +64,23 @@ test "event serialization round trip" {
 }
 
 test "id check" {
-    for i in 0..1000u64 {
-        let evt = Event {
-            id: ZeroID,
-            pubkey: ZeroPK,
-            created_at: Timestamp { secs: i.to_i64() },
-            kind: Kind { v: 1u16 },
-            tags: Tags { items: [] },
-            content: "hello ${i}",
-            sig: ZeroSig,
+    provide { Shim, std.sys.Random.Live } {
+        for i in 0..1000u64 {
+            let evt = Event {
+                id: ZeroID,
+                pubkey: ZeroPK,
+                created_at: Timestamp { secs: i.to_i64() },
+                kind: Kind { v: 1u16 },
+                tags: Tags { items: [] },
+                content: "hello ${i}",
+                sig: ZeroSig,
+            }
+            assert !evt.check_id()
+            evt.sign(SecretKey.generate()?)?
+            assert evt.check_id()
+            evt.content = "${evt.content}!"
+            assert !evt.check_id()
         }
-        assert !evt.check_id()
-        evt.id = evt.get_id()
-        assert evt.check_id()
-        evt.content = "${evt.content}!"
-        assert !evt.check_id()
     }
 }
 

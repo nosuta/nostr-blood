@@ -1,0 +1,116 @@
+// Ported from ../nostr/keys.go and signature_libsecp256k1.go semantics,
+// plus the Go vector checks in types_test.go for pubkey validation.
+namespace nostr
+
+priv const GX_HEX: str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+
+test "secret key 1 gives generator pubkey" {
+    provide { Shim } {
+        assert KeyOne.public_key().hex() == GX_HEX
+        assert KeyOne.hex() == "0000000000000000000000000000000000000000000000000000000000000001"
+        assert KeyOne.string() == "sk::0000000000000000000000000000000000000000000000000000000000000001"
+        assert KeyOne.is_valid()
+        assert !SecretKey.zero().is_valid()
+        assert SecretKey.zero().public_key_opt() is .None
+    }
+}
+
+test "secret key from hex padding and rejection" {
+    provide { Shim } {
+        assert SecretKey.from_hex("1")?.bytes() == KeyOne.bytes()
+        assert SecretKey.from_hex("abcd")?.bytes()[30u64] == 0xabu8
+        assert SecretKey.from_hex("abcd")?.bytes()[31u64] == 0xcdu8
+        let cases: Vec<str> = [
+            "",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            "zz",
+            "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01",
+        ]
+        for bad in cases {
+            let rejected: bool = try { SecretKey.from_hex(bad)?; false } catch { std.Malformed { .. } => true }
+            assert rejected
+        }
+    }
+}
+
+test "schnorr sign and verify via shim" {
+    provide { Shim } {
+        let msg: [u8; 32] = [7u8; 32]
+        let aux: [u8; 32] = [0u8; 32]
+        let sig = schnorr_sign(msg, KeyOne, aux) ?? { assert false; ZeroSig }
+        assert schnorr_verify(msg, sig, PubKey.must_from_hex(GX_HEX))
+        let bad_msg: [u8; 32] = [8u8; 32]
+        assert !schnorr_verify(bad_msg, sig, PubKey.must_from_hex(GX_HEX))
+        assert schnorr_sign(msg, SecretKey.zero(), aux) is .None
+    }
+}
+
+test "event sign sets id pubkey sig" {
+    provide { Shim, std.sys.Random.Live } {
+        let evt = Event.new()
+        evt.kind = KindTextNote
+        evt.created_at = Timestamp { secs: 1700000000i64 }
+        evt.content = "hello"
+        evt.tags = Tags { items: [Tag { items: ["t", "x"] }] }
+        evt.sign(KeyOne)?
+        assert evt.pubkey.hex() == GX_HEX
+        assert evt.check_id()
+        assert evt.verify_id_and_signature()
+        evt.content = "tampered"
+        assert !evt.verify_id_and_signature()
+        let bad: bool = try { evt.sign(SecretKey.zero())?; false } catch { std.Malformed { .. } => true, _ => ? }
+        assert bad
+    }
+}
+
+test "generate produces valid distinct keys" {
+    provide { Shim, std.sys.Random.Live } {
+        let a = SecretKey.generate()?
+        let b = SecretKey.generate()?
+        assert a.is_valid()
+        assert b.is_valid()
+        assert a.bytes() != b.bytes()
+        let evt = Event.new()
+        evt.content = "gen"
+        evt.sign(a)?
+        assert evt.verify_id_and_signature()
+        assert evt.pubkey == a.public_key()
+    }
+}
+
+test "secret wipe zeroes" {
+    provide { Shim, std.sys.Random.Live } {
+        let sk = SecretKey.generate()?
+        assert sk.bytes() != [0u8; 32]
+        sk.wipe()
+        assert sk.bytes() == [0u8; 32]
+        assert !sk.is_valid()
+    }
+}
+
+test "pubkey point validation" {
+    provide { Shim } {
+        assert PubKey.must_from_hex(GX_HEX).is_valid()
+        let p_hex = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"
+        assert !PubKey.must_from_hex(p_hex).is_valid()
+        let rejected: bool = try { PubKey.from_hex_checked(p_hex)?; false } catch { std.Malformed { .. } => true }
+        assert rejected
+        assert PubKey.from_hex_checked(GX_HEX)?.hex() == GX_HEX
+    }
+}
+
+test "key signer signs events" {
+    provide { Shim, std.sys.Random.Live } {
+        let sk = SecretKey.generate()?
+        let pk = sk.public_key()
+        let signer = KeySigner.new(move sk)
+        assert signer.public_key() == pk
+        let evt = Event.new()
+        evt.content = "signed by signer"
+        signer.sign_event(mut evt)?
+        assert evt.pubkey == pk
+        assert evt.verify_id_and_signature()
+        signer.wipe()
+    }
+}

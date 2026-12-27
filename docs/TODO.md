@@ -45,15 +45,21 @@ then transport, then the long tail of NIPs, web last.
 
 ## Phase 2 — Keys and crypto core
 
-- [ ] `SecretKey`/`PubKey` (hex, bech32 via nip19), BIP340 sign/verify and
+- [x] `SecretKey`/`PubKey` (hex, bech32 via nip19), BIP340 sign/verify and
       x-only pubkey through the C shim — spike already proves
-      sk=1 → generator Gx, sign→verify, tamper rejection. Port Go
-      `keys.go`/`signature.go` semantics (incl. the libsecp256k1 backend
-      behavior, which becomes the only backend).
-- [ ] Secret wiping on all key material paths; aux randomness from the
-      `Random` service.
-- [ ] nip19 (bech32 encode/decode: npub/nsec/note/nprofile/nrelay/nevent),
-      nip13 (PoW), timestamp/kind helpers.
+      sk=1 → generator Gx, sign→verify, tamper rejection. Ported Go
+      `keys.go`/`signature.go` semantics with the libsecp256k1 backend as
+      the only backend (`Event.sign`, `schnorr_sign`/`schnorr_verify`,
+      pubkey point validation via new `shim_pubkey_parse`). `KeySigner`
+      (keyer/plain.go) covers signing; its NIP-44 cipher half is Phase 3.
+- [x] Secret wiping on all key material paths (`SecretKey.wipe` + `Wipe`
+      impl, temp buffers/aux wiped via `std.crypto.Secret`); aux randomness
+      from the `std.sys.Random` service.
+- [x] nip19 (`nip19/`: bech32 codec + TLV encode/decode for
+      npub/nsec/note/nprofile/nevent/naddr, `Pointer` enum dispatch),
+      nip13 (`nip13/`: difficulty/check/committed/do_work — single-threaded
+      deterministic search instead of Go's goroutine race), timestamp/kind
+      helpers (done in Phase 1).
 
 ## Phase 3 — ECDH and encrypted NIPs
 

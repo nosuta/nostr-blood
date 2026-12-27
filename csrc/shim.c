@@ -31,6 +31,13 @@ static secp256k1_context* ctx(void) {
     return c;
 }
 
+/* 1 iff pk32 is a valid x-only pubkey: x < p and x^3+7 has a square root. */
+int shim_pubkey_parse(const unsigned char* pk32, size_t pk_len) {
+    secp256k1_xonly_pubkey xpk;
+    if (pk_len != 32) return 0;
+    return secp256k1_xonly_pubkey_parse(ctx(), &xpk, pk32) ? 1 : 0;
+}
+
 /* Blood ABI: [u8] slice = (ptr, len); @ptr = flat ptr. Signatures match spike_check.blood. */
 int shim_pubkey(const unsigned char* sk, size_t sk_len, unsigned char* out32) {
     if (sk_len != 32) return 0;

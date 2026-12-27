@@ -3,6 +3,7 @@
 namespace nostr
 
 test "profile pointer" {
+    provide { Shim } {
     let pk_hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
     let tag = Tag { items: ["p", pk_hex.clone(), "wss://x.com"] }
     let p = profile_pointer_from_tag(tag)?
@@ -25,9 +26,11 @@ test "profile pointer" {
     assert p3.relays.is_empty()
     let bad: bool = try { profile_pointer_from_tag(Tag { items: ["p"] })?; false } catch { std.Malformed { .. } => true }
     assert bad
+    }
 }
 
 test "event pointer" {
+    provide { Shim } {
     let id_hex = "dc90c95f09947507c1044e8f48bcf6350aa6bff1507dd4acfc755b9239b5c962"
     let pk_hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
     let tag = Tag { items: ["e", id_hex.clone(), "wss://x.com", pk_hex.clone()] }
@@ -47,9 +50,11 @@ test "event pointer" {
     assert !p.matches_event(Event.new())
     let bare = event_pointer_from_tag(Tag { items: ["e", id_hex.clone()] })?
     assert bare.as_tag() == Tag { items: ["e", id_hex.clone()] }
+    }
 }
 
 test "entity pointer" {
+    provide { Shim } {
     let pk_hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
     let addr = "30023:${pk_hex}:my-article"
     let p = parse_addr_string(addr)?
@@ -82,6 +87,7 @@ test "entity pointer" {
     assert bad
     let bad_kind: bool = try { parse_addr_string("70000:${pk_hex}:x")?; false } catch { std.Malformed { .. } => true }
     assert bad_kind
+    }
 }
 
 priv fn EntityPointer.relays_is_one(p: EntityPointer) -> bool {

@@ -1,0 +1,88 @@
+// Ported from ../nostr/nip13/nip13_test.go.
+namespace nostr.nip13
+
+priv fn pow_event() -> nostr.Event {
+    nostr.Event {
+        pubkey: nostr.PubKey.must_from_hex("a48380f4cfcc1ad5378294fcac36439770f9c878dd880ffa94bb74ea54a6f243"),
+        kind: nostr.KindTextNote,
+        content: "It's just me mining my own business",
+        ..nostr.Event.new()
+    }
+}
+
+priv fn assert_nonce_tag(tag: nostr.Tag, commitment: i64) {
+    assert tag.items[0] == "nonce"
+    let n = std.num.parse_i64(tag.items[1]) ?? -1i64
+    assert n >= 0i64
+    assert (std.num.parse_i64(tag.items[2]) ?? -1i64) == commitment
+}
+
+test "check difficulty" {
+    let event_id = nostr.ID.must_from_hex("000000000e9d97a1ab09fc381030b346cdd7a142ad57e6df0b46dc9bef6c7e2d")
+    assert difficulty(event_id) == 36i64
+    for min_d in [-1i64, 0i64, 1i64, 35i64, 36i64] {
+        assert check_difficulty(event_id, min_d)
+    }
+    for min_d in [37i64, 42i64] {
+        assert !check_difficulty(event_id, min_d)
+    }
+    assert difficulty(nostr.ZeroID) == 256i64
+}
+
+test "committed difficulty" {
+    let cases: Vec<(i64, str, nostr.Tags)> = [
+        (18i64, "000000000e9d97a1ab09fc381030b346cdd7a142ad57e6df0b46dc9bef6c7e2d", nostr.Tags { items: [nostr.Tag { items: ["-"] }, nostr.Tag { items: ["nonce", "654", "18"] }] }),
+        (36i64, "000000000e9d97a1ab09fc381030b346cdd7a142ad57e6df0b46dc9bef6c7e2d", nostr.Tags { items: [nostr.Tag { items: ["nonce", "12315", "36"] }] }),
+        (0i64, "000000000e9d97a1ab09fc381030b346cdd7a142ad57e6df0b46dc9bef6c7e2d", nostr.Tags { items: [nostr.Tag { items: ["nonce", "12315", "37"] }] }),
+        (0i64, "000000000e9d97a1ab09fc381030b346cdd7a142ad57e6df0b46dc9bef6c7e2d", nostr.Tags { items: [nostr.Tag { items: ["nonce", "654", "64"] }, nostr.Tag { items: ["t", "spam"] }] }),
+        (0i64, "000000000e9d97a1ab09fc381030b346cdd7a142ad57e6df0b46dc9bef6c7e2d", nostr.Tags { items: [] }),
+    ]
+    for case in cases {
+        let evt = nostr.Event {
+            id: nostr.ID.must_from_hex(case.1),
+            tags: case.2.clone(),
+            ..nostr.Event.new()
+        }
+        assert committed_difficulty(evt) == case.0
+    }
+}
+
+test "do work short" {
+    provide { std.sys.Clock.Live } {
+        let pow = do_work(pow_event(), 2i64, std.time.seconds(30i64))?
+        assert_nonce_tag(pow, 2i64)
+    }
+}
+
+test "do work long" {
+    provide { std.sys.Clock.Live } {
+        for target in [8i64, 16i64] {
+            let evt = pow_event()
+            let pow = do_work(evt, target, std.time.seconds(60i64))?
+            assert_nonce_tag(pow, target)
+            evt.tags.items.push(pow)
+            assert check_difficulty(evt.get_id(), target)
+            assert committed_difficulty(evt) == target
+        }
+    }
+}
+
+test "do work timeout" {
+    provide { std.sys.Clock.Live } {
+        let outcome: bool = try { do_work(pow_event(), 256i64, std.time.millis(1i64))?; false } catch {
+            PowError.Timeout => true,
+            PowError.MissingPubKey => false,
+        }
+        assert outcome
+    }
+}
+
+test "do work missing pubkey" {
+    provide { std.sys.Clock.Live } {
+        let outcome: bool = try { do_work(nostr.Event.new(), 2i64, std.time.seconds(1i64))?; false } catch {
+            PowError.MissingPubKey => true,
+            PowError.Timeout => false,
+        }
+        assert outcome
+    }
+}
