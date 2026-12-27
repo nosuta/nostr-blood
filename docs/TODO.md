@@ -7,17 +7,23 @@ then transport, then the long tail of NIPs, web last.
 
 ## Phase 0 — Scaffolding
 
-- [ ] Copy the verified spike into this repo: `csrc/shim.c` + vendored
+- [x] Copy the verified spike into this repo: `csrc/shim.c` + vendored
       `libsecp256k1` (schnorrsig+extrakeys), `wasmwrap/clang` (BLOOD_CC
       wrapper substituting the wasip1 triple for `wasm32-unknown-unknown`
       C compilation), `run.mjs` Node smoke harness.
       Spike origin: `/private/var/folders/1_/zbft94115878k3br4tk_6wf80000gn/T/opencode/blood-secp`
-      (copy before that temp dir is reclaimed).
-- [ ] `package.blood` with pinned `toolchain:`; decide layout: single
-      `nostr` package with `nipXX/` namespaces vs workspace members per NIP.
-- [ ] wasi env documented (`source ~/.local/wasi-sdk-env.sh`); CI-style
-      script that builds all three targets (native, wasip1, unknown) and
-      runs the Node smoke test.
+      (copied 2026-12-28, before that temp dir is reclaimed). The spike
+      Blood file lives on as `spike_check.blood` (`nostr.spike_check`,
+      5/5 checks) until Phase 2 lands the real key API.
+- [x] `package.blood` with pinned `toolchain: "0.0.25"`. Layout decided:
+      single `nostr` package — root `*.blood` for core types, `nipXX/`,
+      `transport/` and `web/` as namespace subdirectories, no workspace
+      and no per-NIP `package.blood` (the FFI `csrc/` shim belongs to the
+      one root package).
+- [x] wasi env documented (`source ~/.local/wasi-sdk-env.sh`, see
+      AGENTS.md "Build / test"); CI-style script `scripts/check-all.sh`
+      builds all three targets (native, wasip1, unknown) and runs the
+      Node smoke test. `SKIP_WASM=1` runs native only.
 
 ## Phase 1 — Core types (pure Blood)
 
@@ -111,7 +117,6 @@ then transport, then the long tail of NIPs, web last.
 
 ## Open questions
 
-- Layout: one package with namespaces vs workspace of per-NIP packages?
 - ECDH route (a)/(b)/(c) above — decide in Phase 3.
 - nip60 scope: full Cashu port, subset, or drop from nostr-blood?
 - Does the pool need the Go fork's EOSE-hint (NIP-67) paths on day one?

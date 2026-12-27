@@ -1,0 +1,23 @@
+Package {
+    name: "nostr"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: ["shim_pubkey", "shim_schnorr_sign", "shim_schnorr_verify", "spike_check"]
+        common: Link {
+            c_sources: [
+                "csrc/shim.c",
+                "csrc/src/secp256k1.c",
+                "csrc/src/precomputed_ecmult.c",
+                "csrc/src/precomputed_ecmult_gen.c",
+            ]
+            include_dirs: ["csrc/include", "csrc/src"]
+            c_flags: [
+                "-DUSE_EXTERNAL_DEFAULT_CALLBACKS",
+                "-DENABLE_MODULE_SCHNORRSIG",
+                "-DENABLE_MODULE_EXTRAKEYS",
+                "-DECMULT_GEN_PREC_BITS=4",
+                "-DECMULT_WINDOW_SIZE=15",
+            ]
+        }
+    }
+}

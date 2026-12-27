@@ -1,0 +1,26 @@
+#!/bin/sh
+# Trial wrapper (wasm builds only; unset BLOOD_CC for native builds).
+# Blood's wasm32-unknown-unknown C compile gets the wasip1 triple substituted:
+# wasi headers reject non-WASI targets, and the resulting objects only need
+# freestanding symbols that Blood's runtime provides.
+WASI_SDK="${WASI_SDK:-$HOME/.local/wasi-sdk-35.0-arm64-macos}"
+WASI_CLANG="$WASI_SDK/bin/clang"
+is_wasm=0
+for a in "$@"; do
+  case "$a" in *wasm32*) is_wasm=1 ;; esac
+done
+if [ "$is_wasm" = "0" ]; then
+  exec /usr/bin/clang "$@"
+fi
+out=""
+for a in "$@"; do
+  case "$a" in
+    *wasm32-unknown-unknown*)
+      a=$(printf '%s' "$a" | sed 's/wasm32-unknown-unknown/wasm32-wasip1/')
+      ;;
+  esac
+  out="$out
+$a"
+done
+# shellcheck disable=SC2086
+exec "$WASI_CLANG" $out

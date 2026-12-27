@@ -1,0 +1,5 @@
+.blood/
+spike_wasi.wasm
+spike_unknown.wasm
+*.o
+*.obj

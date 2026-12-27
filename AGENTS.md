@@ -90,6 +90,9 @@ vectors define correctness.
 ## Build / test
 
 ```sh
+# Everything (native + wasip1 + unknown-unknown + Node smoke; SKIP_WASM=1 = native only)
+sh scripts/check-all.sh
+
 # Native (default)
 blood check
 blood test
