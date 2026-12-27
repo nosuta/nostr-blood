@@ -86,15 +86,30 @@ then transport, then the long tail of NIPs, web last.
 
 ## Phase 4 — Relay transport (native)
 
-- [ ] Relay connection state machine over `http.WsConn` (wss via
+- [x] Relay connection state machine over `http.WsConn` (wss via
       `pkg/tls/io`):REQ/EVENT/EOSE/CLOSED/NOTICE/AUTH flows, subscription
       lifecycle, ping/pong, close codes. Sans-I/O core, socket shell.
-      (Blood `WsClient` is already a sans-I/O machine — reuse its shell
-      conventions; note its IPv4-only dialing.)
-- [ ] Pool: multi-relay fan-out, AUTH dedup, cooldowns, filter merging,
-      batched fetch — port from `../nostr/pool*.go` semantics and tests.
-      Structured tasks replace goroutines; cancellation via task scopes.
-- [ ] Local-relay integration test (opt-in, not in default suite).
+      Done as `transport/relay_core.blood` (pure RelayCore: feed/pump ->
+      actions/outs, ping 19s/800ms×3, fake-EOSE deadlines) +
+      `transport/pool_shell.blood` native shell. Note: the Blood http
+      shell dials IPv4 only (documented http limitation).
+- [x] Pool: multi-relay fan-out, AUTH dedup, cooldowns, filter merging,
+      batched fetch — ported from `../nostr/pool*.go` semantics as
+      `transport/pool_core.blood` (sans-I/O: usableRelays/settle/cooldown
+      snapshots with unix-second persistence shape, publish/subscribe
+      fan-out with ID dedup and EOSE aggregation, 5-min AUTH signature
+      cache) driven by the synchronous native shell (publish/fetch/
+      subscribe+poll). Singleflight AUTH and middleware hooks are not
+      ported (the sans-I/O core is single-threaded; hooks return with
+      the task-based shell if needed).
+- [x] Local-relay integration test (opt-in, not in default suite):
+      `transport/live_tests.blood`, enabled by
+      `NOSTR_BLOOD_LOCAL_RELAY=ws://127.0.0.1:7777`, verified end-to-end
+      (connect → AUTH challenge → publish/OK → REQ fetch/EOSE) against a
+      temporary Go relay. The `http` dep (caps Clock/Fs/Net/Process/
+      Random/Scheduler) is declared in `package.blood`; its grants live
+      in the parent `../workspace.blood` and the lock in
+      `../package.lock` (workspace-root files, outside this repo).
 
 ## Phase 5 — Remaining NIPs (port in this order)
 

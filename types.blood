@@ -155,7 +155,7 @@ pub fn is_valid_32byte_hex(s: str) -> bool {
 /// Byte-exact port of Go `escapeString` in ../nostr/helpers.go, including its
 /// control-character spellings. Bytes >= 0x20 pass through raw, so UTF-8 and
 /// `<`, `>`, `&` are not escaped.
-priv fn escape_json_string(mut dst: std.bytes.Bytes, s: str) {
+pub fn escape_json_string(mut dst: std.bytes.Bytes, s: str) {
     escape_json_string_impl(mut dst, s, false)
 }
 
@@ -163,7 +163,7 @@ priv fn escape_json_string(mut dst: std.bytes.Bytes, s: str) {
 /// for JSON marshaling: backspace/form-feed become \u0008/\u000c and
 /// U+2028/U+2029 are escaped. (Serialize above keeps the Go escapeString
 /// spellings, which differ for those characters.)
-priv fn escape_json_marshal_string(mut dst: std.bytes.Bytes, s: str) {
+pub fn escape_json_marshal_string(mut dst: std.bytes.Bytes, s: str) {
     escape_json_string_impl(mut dst, s, true)
 }
 

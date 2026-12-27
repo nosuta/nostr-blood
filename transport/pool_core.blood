@@ -1,0 +1,555 @@
+// Sans-I/O pool core: many RelayCores, connect-failure cooldowns, fan-out
+// publish/subscribe bookkeeping with event deduplication, and the NIP-42
+// AUTH signature cache. Ported from ../nostr/pool.go, pool_auth.go and
+// pool_cooldown.go semantics (goroutines/channels become actions/outs).
+namespace nostr.transport
+
+/// The outcome of asking the pool to ensure a relay connection.
+@derive(Eq, Copy)
+pub enum EnsureResult {
+    Existing,
+    NeedConnect,
+    CoolingDown { until_ms: u64 },
+}
+
+/// One deduplicated, pool-level output (Go: RelayEvent / RelayClosed /
+/// PublishResult merged into a single out type for the sans-I/O core).
+pub enum PoolOut {
+    Event { pool_serial: Option<i64>, relay_url: str, event: nostr.Event },
+    Eose { pool_serial: i64, relay_url: str, hint: Vec<str>, all_eosed: bool },
+    Closed { pool_serial: Option<i64>, relay_url: str, reason: str },
+    Notice { relay_url: str, notice: str },
+    AuthChallenge { relay_url: str, challenge: str },
+    Ok { relay_url: str, event_id: nostr.ID, ok: bool, reason: str },
+    Count { pool_serial: i64, relay_url: str, count: u32, hyper_log_log: Option<Vec<u8>> },
+}
+
+/// A publish result for one relay (Go `PublishResult`).
+pub struct PublishResult {
+    pub relay_url: str,
+    pub ok: bool,
+    pub reason: str,
+}
+
+pub struct PoolSub {
+    pub serial: i64,
+    relay_serials: Map<str, i64>,
+    eosed_relays: Map<str, bool>,
+    closed_relays: Map<str, bool>,
+    seen: std.Set<nostr.ID>,
+    pub filter: nostr.Filter,
+}
+
+/// The pure multi-relay state machine. The shell owns the sockets; this
+/// owns every RelayCore, cooldown and subscription bookkeeping.
+pub struct PoolCore {
+    relays: Map<str, nostr.transport.RelayCore>,
+    cooldowns: Map<str, u64>,
+    pub cooldown_ttl_ms: u64,
+    subs: Map<i64, nostr.transport.PoolSub>,
+    next_serial: i64,
+    auth_cache: Map<str, (nostr.Event, u64)>,
+}
+
+pub fn PoolCore.new() -> PoolCore {
+    PoolCore {
+        relays: Map.new(),
+        cooldowns: Map.new(),
+        cooldown_ttl_ms: 60000u64,
+        subs: Map.new(),
+        next_serial: 1i64,
+        auth_cache: Map.new(),
+    }
+}
+
+pub fn PoolCore.with_cooldown_ttl(ttl_ms: u64) -> PoolCore {
+    let p = PoolCore.new()
+    p.cooldown_ttl_ms = ttl_ms
+    p
+}
+
+pub fn PoolCore.relay_count(pool: PoolCore) -> u64 {
+    pool.relays.len()
+}
+
+pub fn PoolCore.has_relay(pool: PoolCore, url: str) -> bool {
+    pool.relays.contains(nostr.normalize_url(url))
+}
+
+pub fn PoolCore.is_connected(pool: PoolCore, url: str) -> bool {
+    match pool.relays.get_view(nostr.normalize_url(url)) {
+        .Some(core) => core.is_connected(),
+        .None => false,
+    }
+}
+
+/// Whether `url` should be dialed now (Go `EnsureRelay` minus the dial).
+pub fn PoolCore.ensure_action(mut pool: PoolCore, url: str, now_ms: u64) -> EnsureResult {
+    let nm = nostr.normalize_url(url)
+    if nm == "" {
+        return .NeedConnect
+    }
+    let until = pool.cooldowns.get_cloned(nm) ?? 0u64
+    if until > now_ms {
+        return .CoolingDown { until_ms: until }
+    }
+    if until > 0u64 {
+        pool.cooldowns.remove(nm)
+    }
+    match pool.relays.get_view(nm) {
+        .Some(core) => {
+            if core.is_connected() {
+                .Existing
+            } else {
+                .NeedConnect
+            }
+        }
+        .None => .NeedConnect,
+    }
+}
+
+/// Register a freshly connected relay core (clears its cooldown).
+pub fn PoolCore.attach(mut pool: PoolCore, move core: nostr.transport.RelayCore) {
+    let url = core.url.clone()
+    pool.relays.insert(url.clone(), core)
+    let _removed = pool.cooldowns.remove(url)
+}
+
+/// Remove a relay core (its socket has closed).
+pub fn PoolCore.detach(mut pool: PoolCore, url: str) -> Option<nostr.transport.RelayCore> {
+    pool.relays.remove(nostr.normalize_url(url))
+}
+
+pub fn PoolCore.relay_core(mut pool: PoolCore, url: str) -> Option<nostr.transport.RelayCore> {
+    pool.relays.get_cloned(nostr.normalize_url(url))
+}
+
+/// Cool a relay down (Go `penalize`): never shortens a running cooldown.
+pub fn PoolCore.penalize(mut pool: PoolCore, url: str, now_ms: u64) {
+    let nm = nostr.normalize_url(url)
+    if nm == "" {
+        return
+    }
+    let until = saturating_add2(now_ms, pool.cooldown_ttl_ms)
+    let existing = pool.cooldowns.get_cloned(nm) ?? 0u64
+    if existing > until {
+        pool.cooldowns.insert(nm, existing)
+    } else {
+        pool.cooldowns.insert(nm, until)
+    }
+}
+
+pub fn PoolCore.clear_penalty(mut pool: PoolCore, url: str) {
+    let nm = nostr.normalize_url(url)
+    let _removed = pool.cooldowns.remove(nm)
+}
+
+pub fn PoolCore.clear_all_cooldowns(mut pool: PoolCore) {
+    pool.cooldowns.clear()
+}
+
+/// Active cooldowns as (url, until_unix_seconds) for persistence
+/// (Go `CooldownStore.SaveCooldowns` shape).
+pub fn PoolCore.cooldowns_snapshot(pool: PoolCore, now_ms: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for url in pool.cooldowns.keys_view() {
+        let until = pool.cooldowns.get_cloned(url) ?? 0u64
+        if until > now_ms {
+            out.push((url.clone(), until / 1000u64))
+        }
+    }
+    out
+}
+
+/// Load persisted cooldowns (unix seconds), keeping future ones only.
+pub fn PoolCore.load_cooldowns(mut pool: PoolCore, pairs: Vec<(str, u64)>, now_ms: u64) {
+    for pair in pairs {
+        let until_ms = pair.1 * 1000u64
+        if until_ms > now_ms {
+            pool.cooldowns.insert(nostr.normalize_url(pair.0), until_ms)
+        }
+    }
+}
+
+/// Drop cooling-down relays from `urls`; if all are cooling down, the
+/// full list is returned (Go `usableRelays`).
+pub fn PoolCore.usable_relays(mut pool: PoolCore, urls: Vec<str>, now_ms: u64) -> Vec<str> {
+    if pool.cooldowns.len() == 0u64 {
+        return urls.clone()
+    }
+    let out: Vec<str> = []
+    for url in urls {
+        let nm = nostr.normalize_url(url)
+        let until = pool.cooldowns.get_cloned(nm) ?? 0u64
+        if until > now_ms {
+            continue
+        }
+        if until > 0u64 {
+            pool.cooldowns.remove(nm)
+        }
+        out.push(url.clone())
+    }
+    if out.is_empty() {
+        urls.clone()
+    } else {
+        out
+    }
+}
+
+/// After a one-shot operation: connected relays are cleared, the rest are
+/// penalized (Go `settle`).
+pub fn PoolCore.settle(mut pool: PoolCore, urls: Vec<str>, now_ms: u64) {
+    for url in urls {
+        if pool.is_connected(url) {
+            pool.clear_penalty(url)
+        } else {
+            pool.penalize(url, now_ms)
+        }
+    }
+}
+
+/// Per-URL connected status without dialing (Go `ConnectedRelays`).
+pub fn PoolCore.connected_relays(pool: PoolCore, urls: Vec<str>) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for url in urls {
+        out.push((url.clone(), pool.is_connected(url)))
+    }
+    out
+}
+
+priv fn saturating_add2(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Fan a publish out to the given relays (URL-deduplicated, cooldowns
+/// filtered). Returns (url, frame) pairs for connected relays present in
+/// the pool; the shell ensures connections first.
+pub fn PoolCore.publish_actions(mut pool: PoolCore, urls: Vec<str>, event: nostr.Event, now_ms: u64) -> Vec<(str, str)> {
+    let usable = pool.usable_relays(urls, now_ms)
+    let out: Vec<(str, str)> = []
+    let seen_urls: Vec<str> = []
+    for url in usable {
+        let nm = nostr.normalize_url(url)
+        let dup = false
+        for s in seen_urls {
+            if s == nm { dup = true }
+        }
+        if dup {
+            continue
+        }
+        seen_urls.push(nm.clone())
+        if pool.relays.get_cloned(nm) is .Some(core) {
+            let frame = core.publish(event)
+            pool.relays.insert(nm.clone(), core)
+            out.push((nm, frame))
+        }
+    }
+    out
+}
+
+/// Open one pool subscription across the usable, connected relays.
+/// Returns the pool serial and (url, REQ frame) pairs.
+pub fn PoolCore.subscribe_actions(mut pool: PoolCore, urls: Vec<str>, filter: nostr.Filter, label: str, eose_timeout_ms: u64, now_ms: u64) -> (i64, Vec<(str, str)>) {
+    let serial = pool.next_serial
+    pool.next_serial += 1i64
+    let sub = nostr.transport.PoolSub {
+        serial,
+        relay_serials: Map.new(),
+        eosed_relays: Map.new(),
+        closed_relays: Map.new(),
+        seen: std.Set.new(),
+        filter: filter.clone(),
+    }
+    pool.subs.insert(serial, sub)
+    let usable = pool.usable_relays(urls, now_ms)
+    let out: Vec<(str, str)> = []
+    for url in usable {
+        let nm = nostr.normalize_url(url)
+        if pool.relays.get_cloned(nm) is .Some(core) {
+            if core.is_connected() {
+                let (relay_serial, frame) = core.subscribe(filter, label, false, eose_timeout_ms, now_ms)
+                pool.relays.insert(nm.clone(), core)
+                if pool.subs.get_cloned(serial) is .Some(mut_ps) {
+                    mut_ps.relay_serials.insert(nm.clone(), relay_serial)
+                    pool.subs.insert(serial, mut_ps)
+                }
+                out.push((nm, frame))
+            }
+        }
+    }
+    (serial, out)
+}
+
+/// Close a pool subscription everywhere; returns CLOSE frames to send.
+pub fn PoolCore.unsubscribe_actions(mut pool: PoolCore, pool_serial: i64) -> Vec<(str, str)> {
+    let sub = match pool.subs.remove(pool_serial) {
+        .Some(s) => s,
+        .None => return [],
+    }
+    let out: Vec<(str, str)> = []
+    for url in sub.relay_serials.keys_view() {
+        let relay_serial = sub.relay_serials.get_cloned(url) ?? 0i64
+        if pool.relays.get_cloned(url) is .Some(core) {
+            if core.unsubscribe(relay_serial) is .Some(frame) {
+                out.push((url.clone(), frame))
+            }
+            pool.relays.insert(url.clone(), core)
+        }
+    }
+    out
+}
+
+pub fn PoolCore.has_sub(pool: PoolCore, pool_serial: i64) -> bool {
+    pool.subs.contains(pool_serial)
+}
+
+/// Feed a frame from one relay through its core and translate the outs to
+/// pool level (event dedup + EOSE aggregation live here).
+pub fn PoolCore.feed(mut pool: PoolCore, url: str, message: str, now_ms: u64) -> Vec<nostr.transport.PoolOut> needs { nostr.Shim } {
+    let nm = nostr.normalize_url(url)
+    let core = match pool.relays.get_cloned(nm) {
+        .Some(c) => c,
+        .None => return [],
+    }
+    let relay_outs = core.feed(message, now_ms)
+    pool.relays.insert(nm.clone(), core)
+    let out: Vec<nostr.transport.PoolOut> = []
+    for relay_out in relay_outs {
+        pool.translate_out(nm.clone(), relay_out, mut out)
+    }
+    out
+}
+
+priv fn PoolCore.translate_out(mut pool: PoolCore, move relay_url: str, relay_out: nostr.transport.RelayOut, mut out: Vec<nostr.transport.PoolOut>) {
+    match relay_out {
+        .Event { serial, event } => {
+            match pool.find_pool_sub(relay_url, serial) {
+                .Some(pool_serial) => {
+                    if pool.subs.get_cloned(pool_serial) is .Some(sub) {
+                        if sub.seen.contains(event.id) {
+                            return
+                        }
+                        sub.seen.insert(event.id)
+                        pool.subs.insert(pool_serial, sub)
+                    }
+                    out.push(nostr.transport.PoolOut.Event { pool_serial: .Some(pool_serial), relay_url, event: event.clone() })
+                }
+                .None => {
+                    out.push(nostr.transport.PoolOut.Event { pool_serial: .None, relay_url, event: event.clone() })
+                }
+            }
+        }
+        .Eose { serial, hint } => {
+            match pool.find_pool_sub(relay_url, serial) {
+                .Some(pool_serial) => {
+                    let all = true
+                    if pool.subs.get_cloned(pool_serial) is .Some(sub) {
+                        sub.eosed_relays.insert(relay_url.clone(), true)
+                        pool.subs.insert(pool_serial, sub.clone())
+                        for u in sub.relay_serials.keys_view() {
+                            let done = sub.eosed_relays.get_cloned(u) ?? false
+                            let closed = sub.closed_relays.get_cloned(u) ?? false
+                            if !done && !closed {
+                                all = false
+                            }
+                        }
+                    }
+                    out.push(nostr.transport.PoolOut.Eose { pool_serial, relay_url, hint: hint.clone(), all_eosed: all })
+                }
+                .None => {},
+            }
+        }
+        .Closed { serial, reason } => {
+            match pool.find_pool_sub(relay_url, serial) {
+                .Some(pool_serial) => {
+                    if pool.subs.get_cloned(pool_serial) is .Some(sub) {
+                        sub.closed_relays.insert(relay_url.clone(), true)
+                        pool.subs.insert(pool_serial, sub)
+                    }
+                    out.push(nostr.transport.PoolOut.Closed { pool_serial: .Some(pool_serial), relay_url, reason: reason.clone() })
+                }
+                .None => {
+                    out.push(nostr.transport.PoolOut.Closed { pool_serial: .None, relay_url, reason: reason.clone() })
+                }
+            }
+        }
+        .Notice(notice) => {
+            out.push(nostr.transport.PoolOut.Notice { relay_url, notice: notice.clone() })
+        }
+        .AuthChallenge(challenge) => {
+            out.push(nostr.transport.PoolOut.AuthChallenge { relay_url, challenge: challenge.clone() })
+        }
+        .Ok { event_id, ok, reason } => {
+            out.push(nostr.transport.PoolOut.Ok { relay_url, event_id, ok, reason: reason.clone() })
+        }
+        .Count { serial, count, hyper_log_log } => {
+            match pool.find_pool_sub(relay_url, serial) {
+                .Some(pool_serial) => {
+                    out.push(nostr.transport.PoolOut.Count { pool_serial, relay_url, count, hyper_log_log: hyper_log_log.clone() })
+                }
+                .None => {},
+            }
+        }
+        .Unknown(_) => {},
+    }
+}
+
+priv fn PoolCore.find_pool_sub(pool: PoolCore, relay_url: str, relay_serial: i64) -> Option<i64> {
+    for serial in pool.subs.keys_view() {
+        if pool.subs.get_view(serial) is .Some(sub) {
+            if sub.relay_serials.get_view(relay_url) == .Some(relay_serial) {
+                return .Some(serial)
+            }
+        }
+    }
+    .None
+}
+
+/// Pump one relay core (ping/EOSE deadlines); returns (url, actions) for
+/// the shell to execute plus translated outs.
+pub fn PoolCore.pump_relay(mut pool: PoolCore, url: str, now_ms: u64) -> (Vec<nostr.transport.Action>, Vec<nostr.transport.PoolOut>) needs { nostr.Shim } {
+    let nm = nostr.normalize_url(url)
+    let core = match pool.relays.get_cloned(nm) {
+        .Some(c) => c,
+        .None => return ([], []),
+    }
+    let (actions, relay_outs) = core.pump(now_ms)
+    pool.relays.insert(nm.clone(), core)
+    let out: Vec<nostr.transport.PoolOut> = []
+    for relay_out in relay_outs {
+        pool.translate_out(nm.clone(), relay_out, mut out)
+    }
+    (actions, out)
+}
+
+/// The cached signed AUTH event for (relay, challenge), when fresh
+/// (5-minute TTL, Go `authDeduper`).
+pub fn PoolCore.auth_cached(pool: PoolCore, url: str, challenge: str, now_ms: u64) -> Option<nostr.Event> {
+    let key = auth_cache_key(url, challenge)
+    match pool.auth_cache.get_cloned(key) {
+        .Some((event, at)) => {
+            if now_ms >= at && (now_ms - at) < 300000u64 {
+                .Some(event)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Record a signed AUTH event in the dedup cache (max 128 entries, then
+/// expired entries are swept, then the cache is cleared — as in Go).
+pub fn PoolCore.record_auth(mut pool: PoolCore, url: str, challenge: str, signed: nostr.Event, now_ms: u64) {
+    if challenge == "" {
+        return
+    }
+    let key = auth_cache_key(url, challenge)
+    if pool.auth_cache.len() >= 128u64 {
+        let stale: Vec<str> = []
+        for k in pool.auth_cache.keys_view() {
+            if pool.auth_cache.get_cloned(k) is .Some((_, at)) {
+                if now_ms >= at && (now_ms - at) >= 300000u64 {
+                    stale.push(k.clone())
+                }
+            }
+        }
+        for k in stale {
+            pool.auth_cache.remove(k)
+        }
+        if pool.auth_cache.len() >= 128u64 {
+            pool.auth_cache.clear()
+        }
+    }
+    pool.auth_cache.insert(key, (signed.clone(), now_ms))
+}
+
+priv fn auth_cache_key(url: str, challenge: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(nostr.normalize_url(url))
+    out.push_byte(0u8)
+    out.push_str(challenge)
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()),
+    }
+}
+
+/// The relay URLs a pool subscription is open on (shell-facing helper).
+pub fn PoolCore.sub_relay_urls(pool: PoolCore, pool_serial: i64) -> Vec<str> {
+    match pool.subs.get_cloned(pool_serial) {
+        .Some(sub) => {
+            let out: Vec<str> = []
+            for u in sub.relay_serials.keys_view() {
+                out.push(u.clone())
+            }
+            out
+        }
+        .None => [],
+    }
+}
+
+/// Note a pong for one relay (shell-facing wrapper).
+pub fn PoolCore.note_pong(mut pool: PoolCore, url: str) {
+    let nm = nostr.normalize_url(url)
+    if pool.relays.get_cloned(nm) is .Some(core) {
+        core.note_pong()
+        pool.relays.insert(nm, core)
+    }
+}
+
+/// Report a lost socket for one relay, translating the Closed outs.
+pub fn PoolCore.connection_lost(mut pool: PoolCore, url: str, reason: str) -> Vec<nostr.transport.PoolOut> {
+    let nm = nostr.normalize_url(url)
+    let core = match pool.relays.get_cloned(nm) {
+        .Some(c) => c,
+        .None => return [],
+    }
+    let relay_outs = core.connection_lost(reason)
+    pool.relays.insert(nm.clone(), core)
+    let out: Vec<nostr.transport.PoolOut> = []
+    for relay_out in relay_outs {
+        pool.translate_out(nm.clone(), relay_out, mut out)
+    }
+    out
+}
+
+/// Build the unsigned AUTH event for a relay's current challenge.
+pub fn PoolCore.make_auth_event(pool: PoolCore, url: str, created_at: nostr.Timestamp) -> Option<nostr.Event> {
+    match pool.relays.get_view(nostr.normalize_url(url)) {
+        .Some(core) => .Some(core.make_auth_event(created_at)),
+        .None => .None,
+    }
+}
+
+/// Queue a signed AUTH event on a relay; returns the frame to send.
+pub fn PoolCore.submit_auth(mut pool: PoolCore, url: str, signed: nostr.Event) -> Option<str> {
+    let nm = nostr.normalize_url(url)
+    if pool.relays.get_cloned(nm) is .Some(core) {
+        let frame = core.submit_auth(signed)
+        pool.relays.insert(nm, core)
+        .Some(frame)
+    } else {
+        .None
+    }
+}
+
+/// Close one relay core and drop it from the pool, returning the socket
+/// actions to execute and the translated outs.
+pub fn PoolCore.close_relay(mut pool: PoolCore, url: str, code: u16, reason: str) -> (Vec<nostr.transport.Action>, Vec<nostr.transport.PoolOut>) {
+    let nm = nostr.normalize_url(url)
+    let core = match pool.relays.get_cloned(nm) {
+        .Some(c) => c,
+        .None => return ([], []),
+    }
+    let (actions, relay_outs) = core.close(code, reason)
+    let out: Vec<nostr.transport.PoolOut> = []
+    for relay_out in relay_outs {
+        pool.translate_out(nm.clone(), relay_out, mut out)
+    }
+    pool.relays.remove(nm)
+    (actions, out)
+}

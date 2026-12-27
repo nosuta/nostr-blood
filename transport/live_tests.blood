@@ -1,0 +1,41 @@
+// Opt-in live-relay smoke test: set NOSTR_BLOOD_LOCAL_RELAY to a local
+// relay ws URL (e.g. ws://127.0.0.1:7777) to enable. Skipped otherwise,
+// so the default suite never touches the network.
+namespace nostr.transport
+
+test "live relay smoke opt-in" {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+        let url = std.sys.Env.var("NOSTR_BLOOD_LOCAL_RELAY") ?? ""
+        if url == "" {
+            return
+        }
+        let config = http.WsDialConfig {
+            allow_insecure: true,
+            allow_private_ips: true,
+            connect_timeout_ms: 5000u64,
+            client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+        }
+        let sk = nostr.SecretKey.generate()?
+        let evt = nostr.Event.new()
+        evt.kind = nostr.KindTextNote
+        evt.content = "live smoke"
+        evt.created_at = nostr.Timestamp.now()
+        evt.sign(nostr.KeyOne)?
+        // Pool is linear: no `?` after this point (it would exit without
+        // consuming the pool); failures are folded into booleans instead.
+        let pool = nostr.transport.Pool.with_auth(move sk)
+        assert pool.connect(url, [], config)
+        let published: bool = try { pool.publish([url.clone()], evt, 7000u64, config)?; true } catch {
+            nostr.transport.RelayError.ConnectFailed | nostr.transport.RelayError.CoolingDown | nostr.transport.RelayError.Disconnected | nostr.transport.RelayError.Timeout | nostr.transport.RelayError.AuthFailed | nostr.transport.RelayError.Transport => false,
+        }
+        assert published
+        let f = nostr.Filter.new()
+        f.ids = .Some([evt.id])
+        let got: Vec<nostr.Event> = try { pool.fetch([url.clone()], f, 7000u64, config)? } catch {
+            nostr.transport.RelayError.ConnectFailed | nostr.transport.RelayError.CoolingDown | nostr.transport.RelayError.Disconnected | nostr.transport.RelayError.Timeout | nostr.transport.RelayError.AuthFailed | nostr.transport.RelayError.Transport => [],
+        }
+        assert got.len() >= 1u64
+        assert got[0].id == evt.id
+        pool.close("done")
+    }
+}

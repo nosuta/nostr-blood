@@ -1,0 +1,423 @@
+// Sans-I/O relay connection core: the NIP-01/42/45 message state machine
+// with no I/O. A shell (native WsConn today, a JS host on web later) owns
+// the socket, feeds received text frames into `feed`, and executes the
+// returned Actions. Ported from ../nostr/relay.go + subscription.go
+// semantics (the Go goroutines/channels become explicit outs/actions).
+namespace nostr.transport
+
+/// An effect the shell must perform on the socket.
+@derive(Eq)
+pub enum Action {
+    SendText(str),
+    Ping,
+    Close { code: u16, reason: str },
+}
+
+/// One decoded relay-to-client message, dispatched by the core.
+pub enum RelayOut {
+    Event { serial: i64, event: nostr.Event },
+    Eose { serial: i64, hint: Vec<str> },
+    Closed { serial: i64, reason: str },
+    Notice(str),
+    AuthChallenge(str),
+    Ok { event_id: nostr.ID, ok: bool, reason: str },
+    Count { serial: i64, count: u32, hyper_log_log: Option<Vec<u8>> },
+    Unknown(str),
+}
+
+@derive(Eq)
+pub struct SubscriptionState {
+    pub serial: i64,
+    pub id: str,
+    pub filter: nostr.Filter,
+    pub eosed: bool,
+    pub count_mode: bool,
+}
+
+/// The pure relay state machine (Go `Relay` minus its socket/goroutines).
+pub struct RelayCore {
+    pub url: str,
+    pub assume_valid: bool,
+    pub challenge: str,
+    subs: Map<i64, nostr.transport.SubscriptionState>,
+    next_serial: i64,
+    pending_ok: Map<nostr.ID, u64>,
+    connected: bool,
+    ping_at_ms: u64,
+    ping_deadline_ms: u64,
+    ping_pending: bool,
+    ping_failures: u64,
+    eose_deadlines: Map<i64, u64>,
+}
+
+pub fn RelayCore.new(url: str) -> RelayCore {
+    RelayCore {
+        url: nostr.normalize_url(url),
+        assume_valid: false,
+        challenge: "",
+        subs: Map.new(),
+        next_serial: 1i64,
+        pending_ok: Map.new(),
+        connected: false,
+        ping_at_ms: 0u64,
+        ping_deadline_ms: 0u64,
+        ping_pending: false,
+        ping_failures: 0u64,
+        eose_deadlines: Map.new(),
+    }
+}
+
+pub fn RelayCore.is_connected(core: RelayCore) -> bool {
+    core.connected
+}
+
+pub fn RelayCore.mark_open(mut core: RelayCore, now_ms: u64) {
+    core.connected = true
+    core.ping_at_ms = saturating_add(now_ms, 19000u64)
+    core.ping_deadline_ms = 0u64
+    core.ping_pending = false
+    core.ping_failures = 0u64
+}
+
+pub fn RelayCore.sub_serials(core: RelayCore) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for k in core.subs.keys_view() {
+        out.push(k)
+    }
+    out
+}
+
+pub fn RelayCore.subscription(core: RelayCore, serial: i64) -> Option<nostr.transport.SubscriptionState> {
+    core.subs.get_cloned(serial)
+}
+
+pub fn RelayCore.pending_ok_count(core: RelayCore, id: nostr.ID) -> u64 {
+    core.pending_ok.get_cloned(id) ?? 0u64
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn req_text(sub_id: str, filter: nostr.Filter) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\"REQ\",")
+    nostr.escape_json_marshal_string(mut out, sub_id)
+    out.push_byte(44u8)
+    out.push_str(filter.to_json())
+    out.push_byte(93u8)
+    bytes_str(out)
+}
+
+priv fn count_text(sub_id: str, filter: nostr.Filter) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\"COUNT\",")
+    nostr.escape_json_marshal_string(mut out, sub_id)
+    out.push_byte(44u8)
+    out.push_str(filter.to_json())
+    out.push_byte(93u8)
+    bytes_str(out)
+}
+
+priv fn close_text(sub_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\"CLOSE\",")
+    nostr.escape_json_marshal_string(mut out, sub_id)
+    out.push_byte(93u8)
+    bytes_str(out)
+}
+
+priv fn event_text(label: str, event: nostr.Event) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\"")
+    out.push_str(label)
+    out.push_str("\",")
+    out.push_str(event.to_json())
+    out.push_byte(93u8)
+    bytes_str(out)
+}
+
+priv fn bytes_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+/// Register a subscription and return its serial plus the REQ (or COUNT)
+/// frame to send. `eose_timeout_ms` 0 means the Go default 7s; u64.MAX
+/// disables the fake-EOSE timer.
+pub fn RelayCore.subscribe(mut core: RelayCore, filter: nostr.Filter, label: str, count_mode: bool, eose_timeout_ms: u64, now_ms: u64) -> (i64, str) {
+    let serial = core.next_serial
+    core.next_serial += 1i64
+    let id = "${serial}:${label}"
+    let state = nostr.transport.SubscriptionState { serial, id: id.clone(), filter: filter.clone(), eosed: false, count_mode }
+    core.subs.insert(serial, state)
+    if eose_timeout_ms == 0u64 {
+        core.eose_deadlines.insert(serial, saturating_add(now_ms, 7000u64))
+    } else if eose_timeout_ms != std.u64.MAX {
+        core.eose_deadlines.insert(serial, saturating_add(now_ms, eose_timeout_ms))
+    }
+    if count_mode {
+        (serial, count_text(id, filter))
+    } else {
+        (serial, req_text(id, filter))
+    }
+}
+
+/// Remove a subscription; returns the CLOSE frame to send when connected.
+pub fn RelayCore.unsubscribe(mut core: RelayCore, serial: i64) -> Option<str> {
+    let state = core.subs.remove(serial) ?? return .None
+    core.eose_deadlines.remove(serial)
+    if core.connected {
+        .Some(close_text(state.id))
+    } else {
+        .None
+    }
+}
+
+/// Queue an EVENT publish; returns the frame to send. The OK answer (or
+/// its absence) is reported back through feed's RelayOut.Ok.
+pub fn RelayCore.publish(mut core: RelayCore, event: nostr.Event) -> str {
+    let n = core.pending_ok.get_cloned(event.id) ?? 0u64
+    core.pending_ok.insert(event.id, n + 1u64)
+    event_text("EVENT", event)
+}
+
+/// Build the unsigned AUTH event for the current challenge (shell signs it
+/// with its key, then calls submit_auth).
+pub fn RelayCore.make_auth_event(core: RelayCore, created_at: nostr.Timestamp) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.KindClientAuthentication
+    evt.created_at = created_at
+    evt.tags = nostr.Tags {
+        items: [
+            nostr.Tag { items: ["relay", core.url.clone()] },
+            nostr.Tag { items: ["challenge", core.challenge.clone()] },
+        ],
+    }
+    evt
+}
+
+/// Queue a signed AUTH event; returns the frame to send.
+pub fn RelayCore.submit_auth(mut core: RelayCore, signed: nostr.Event) -> str {
+    let n = core.pending_ok.get_cloned(signed.id) ?? 0u64
+    core.pending_ok.insert(signed.id, n + 1u64)
+    event_text("AUTH", signed)
+}
+
+/// Feed one text frame from the relay; returns dispatched outs.
+/// Signature verification runs unless assume_valid (Go Relay.AssumeValid).
+pub fn RelayCore.feed(mut core: RelayCore, message: str, _now_ms: u64) -> Vec<RelayOut> needs { nostr.Shim } {
+    let env = try { nostr.parse_message(message)? } catch {
+        nostr.ParseError.UnknownLabel => return [nostr.transport.RelayOut.Unknown(message.clone())],
+        nostr.ParseError.InvalidJsonEnvelope | nostr.ParseError.Malformed { .. } => return [],
+    }
+    match env {
+        .Notice(s) => [nostr.transport.RelayOut.Notice(s)],
+        .AuthChallenge(ch) => {
+            core.challenge = ch.clone()
+            [nostr.transport.RelayOut.AuthChallenge(ch)]
+        }
+        .AuthEvent(_) => [],
+        .Event { subscription_id, event } => core.feed_event(subscription_id, event),
+        .Eose { subscription_id, auth, finish, more } => {
+            let serial = parse_serial(subscription_id)
+            match serial {
+                .Some(snum) => {
+                    if core.subs.get_cloned(snum) is .Some(st) {
+                        if st.eosed {
+                            []
+                        } else {
+                            core.eose_deadlines.remove(snum)
+                            let updated = nostr.transport.SubscriptionState { eosed: true, ..st }
+                            core.subs.insert(snum, updated)
+                            let hint: Vec<str> = []
+                            if auth { hint.push("auth") }
+                            if finish { hint.push("finish") }
+                            if more { hint.push("more") }
+                            [nostr.transport.RelayOut.Eose { serial: snum, hint }]
+                        }
+                    } else {
+                        []
+                    }
+                }
+                .None => [],
+            }
+        }
+        .Closed { subscription_id, reason } => {
+            let serial = parse_serial(subscription_id)
+            match serial {
+                .Some(snum) => {
+                    if core.subs.remove(snum) is .Some(_) {
+                        core.eose_deadlines.remove(snum)
+                        [nostr.transport.RelayOut.Closed { serial: snum, reason }]
+                    } else {
+                        []
+                    }
+                }
+                .None => [],
+            }
+        }
+        .Ok { event_id, ok, reason } => {
+            let n = core.pending_ok.get_cloned(event_id) ?? 0u64
+            if n > 0u64 {
+                if n == 1u64 {
+                    core.pending_ok.remove(event_id)
+                } else {
+                    core.pending_ok.insert(event_id, n - 1u64)
+                }
+            }
+            [nostr.transport.RelayOut.Ok { event_id, ok, reason }]
+        }
+        .Count { subscription_id, count, hyper_log_log, .. } => {
+            let serial = parse_serial(subscription_id)
+            match (serial, count) {
+                (.Some(snum), .Some(c)) => {
+                    if core.subs.contains(snum) {
+                        [nostr.transport.RelayOut.Count { serial: snum, count: c, hyper_log_log }]
+                    } else {
+                        []
+                    }
+                }
+                _ => [],
+            }
+        }
+        .Req { .. } | .Close(_) => [],
+    }
+}
+
+priv fn RelayCore.feed_event(mut core: RelayCore, subscription_id: Option<str>, event: nostr.Event) -> Vec<RelayOut> needs { nostr.Shim } {
+    let sub_id = match subscription_id {
+        .Some(s) => s,
+        .None => return [],
+    }
+    let serial = match parse_serial(sub_id) {
+        .Some(n) => n,
+        .None => return [],
+    }
+    let state = match core.subs.get_cloned(serial) {
+        .Some(st) => st,
+        .None => return [],
+    }
+    let matches = if state.eosed {
+        state.filter.matches_ignoring_timestamp_constraints(event)
+    } else {
+        state.filter.matches(event)
+    }
+    if !matches {
+        return []
+    }
+    if !core.assume_valid {
+        if !event.verify_signature() {
+            return []
+        }
+    }
+    [nostr.transport.RelayOut.Event { serial, event: event.clone() }]
+}
+
+/// Go `subIdToSerial`: the integer before the first ':' (whole string when
+/// no colon), or -1-ish via parse failure => None here.
+priv fn parse_serial(sub_id: str) -> Option<i64> {
+    let b: [u8] = sub_id
+    let colon = std.bytes.find_byte(b, 0u64, b.len(), 58u8)
+    let head = sub_id[0..colon]
+    try { .Some(std.num.parse_i64(head)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Note a pong from the peer: clears the pending ping and failure count.
+pub fn RelayCore.note_pong(mut core: RelayCore) {
+    core.ping_pending = false
+    core.ping_deadline_ms = 0u64
+    core.ping_failures = 0u64
+}
+
+/// Time-driven work: due pings, ping timeouts (3 strikes closes, as in Go),
+/// and fake-EOSE deadlines.
+pub fn RelayCore.pump(mut core: RelayCore, now_ms: u64) -> (Vec<nostr.transport.Action>, Vec<nostr.transport.RelayOut>) {
+    let actions: Vec<nostr.transport.Action> = []
+    let outs: Vec<nostr.transport.RelayOut> = []
+    if !core.connected {
+        return (actions, outs)
+    }
+    if core.ping_pending && core.ping_deadline_ms > 0u64 && now_ms >= core.ping_deadline_ms {
+        core.ping_pending = false
+        core.ping_deadline_ms = 0u64
+        core.ping_failures += 1u64
+        if core.ping_failures >= 3u64 {
+            let (a2, o2) = core.close_internal(1000u16, "ping failed")
+            return (a2, o2)
+        }
+    }
+    if !core.ping_pending && core.ping_at_ms > 0u64 && now_ms >= core.ping_at_ms {
+        core.ping_pending = true
+        core.ping_deadline_ms = saturating_add(now_ms, 800u64)
+        core.ping_at_ms = saturating_add(now_ms, 19000u64)
+        actions.push(nostr.transport.Action.Ping)
+    }
+    let due_serials: Vec<i64> = []
+    for serial in core.eose_deadlines.keys_view() {
+        let deadline = core.eose_deadlines.get_cloned(serial) ?? 0u64
+        if deadline > 0u64 && now_ms >= deadline {
+            due_serials.push(serial)
+        }
+    }
+    for serial in due_serials {
+        core.eose_deadlines.remove(serial)
+        if core.subs.get_cloned(serial) is .Some(st) {
+            if !st.eosed {
+                let updated = nostr.transport.SubscriptionState { eosed: true, ..st }
+                core.subs.insert(serial, updated)
+                outs.push(nostr.transport.RelayOut.Eose { serial, hint: [] })
+            }
+        }
+    }
+    (actions, outs)
+}
+
+/// Close the core (Go `Relay.Close`): emits the socket Close action and a
+/// Closed out per live subscription.
+pub fn RelayCore.close(mut core: RelayCore, code: u16, reason: str) -> (Vec<nostr.transport.Action>, Vec<nostr.transport.RelayOut>) {
+    core.close_internal(code, reason)
+}
+
+priv fn RelayCore.close_internal(mut core: RelayCore, code: u16, reason: str) -> (Vec<nostr.transport.Action>, Vec<nostr.transport.RelayOut>) {
+    if !core.connected {
+        return ([], [])
+    }
+    core.connected = false
+    core.ping_pending = false
+    core.ping_deadline_ms = 0u64
+    let outs: Vec<nostr.transport.RelayOut> = []
+    for serial in core.sub_serials() {
+        outs.push(nostr.transport.RelayOut.Closed { serial, reason: reason.clone() })
+    }
+    core.subs.clear()
+    core.eose_deadlines.clear()
+    core.pending_ok.clear()
+    ([nostr.transport.Action.Close { code, reason: reason.clone() }], outs)
+}
+
+/// The socket died: clear state and report every subscription closed.
+pub fn RelayCore.connection_lost(mut core: RelayCore, reason: str) -> Vec<nostr.transport.RelayOut> {
+    if !core.connected {
+        return []
+    }
+    core.connected = false
+    core.ping_pending = false
+    core.ping_deadline_ms = 0u64
+    let outs: Vec<nostr.transport.RelayOut> = []
+    for serial in core.sub_serials() {
+        outs.push(nostr.transport.RelayOut.Closed { serial, reason: reason.clone() })
+    }
+    core.subs.clear()
+    core.eose_deadlines.clear()
+    core.pending_ok.clear()
+    outs
+}

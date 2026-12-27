@@ -1,0 +1,167 @@
+// Sans-I/O pool semantics from ../nostr/pool.go, pool_auth.go and
+// pool_cooldown.go, exercised without any socket.
+namespace nostr.transport
+
+priv fn open_core(url: str, now_ms: u64) -> RelayCore {
+    let core = RelayCore.new(url)
+    core.mark_open(now_ms)
+    core
+}
+
+priv fn pool_signed_event(content: str) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.KindTextNote
+    evt.content = content.clone()
+    evt.created_at = nostr.Timestamp { secs: 1700000000i64 }
+    evt.sign(nostr.KeyOne)?
+    evt
+}
+
+priv fn pool_event_frame(sub_id: str, evt: nostr.Event) -> str {
+    let s = "[\"EVENT\",\"${sub_id}\","
+    s.push(evt.to_json())
+    s.push("]")
+    s
+}
+
+test "ensure attach and cooldown lifecycle" {
+    let pool = PoolCore.new()
+    assert pool.ensure_action("wss://x.com", 1000u64) is .NeedConnect
+    pool.attach(open_core("x.com", 1000u64))
+    assert pool.ensure_action("wss://x.com", 1000u64) is .Existing
+    assert pool.is_connected("x.com")
+    pool.penalize("wss://x.com", 1000u64)
+    if pool.ensure_action("wss://x.com", 2000u64) is .CoolingDown { until_ms: u } {
+        assert u == 61000u64
+    } else {
+        assert false
+    }
+    // A later penalize never shortens the running cooldown.
+    pool.penalize("wss://x.com", 2000u64)
+    if pool.ensure_action("wss://x.com", 3000u64) is .CoolingDown { until_ms: u2 } {
+        assert u2 == 62000u64
+    } else {
+        assert false
+    }
+    pool.clear_penalty("wss://x.com")
+    assert pool.ensure_action("wss://x.com", 3000u64) is .Existing
+    // Expired cooldown is forgotten on read.
+    pool.penalize("wss://y.com", 0u64)
+    assert pool.ensure_action("wss://y.com", 61000u64) is .NeedConnect
+}
+
+test "usable relays falls back to full set" {
+    let pool = PoolCore.new()
+    pool.penalize("wss://a.com", 0u64)
+    pool.penalize("wss://b.com", 0u64)
+    let usable = pool.usable_relays(["wss://a.com", "wss://b.com"], 1000u64)
+    assert usable.len() == 2u64
+    let usable2 = pool.usable_relays(["wss://a.com", "wss://c.com"], 1000u64)
+    assert usable2 == ["wss://c.com"]
+}
+
+test "cooldown snapshot round trip" {
+    let pool = PoolCore.new()
+    pool.penalize("wss://a.com", 100000u64)
+    let snap = pool.cooldowns_snapshot(100000u64)
+    assert snap.len() == 1u64
+    assert snap[0].0 == "wss://a.com"
+    assert snap[0].1 == 160u64
+    let pool2 = PoolCore.new()
+    pool2.load_cooldowns(snap, 100000u64)
+    if pool2.ensure_action("wss://a.com", 100000u64) is .CoolingDown { until_ms: u } {
+        assert u == 160000u64
+    } else {
+        assert false
+    }
+    // Expired entries are not loaded.
+    let pool3 = PoolCore.new()
+    pool3.load_cooldowns(snap, 200000u64)
+    assert pool3.ensure_action("wss://a.com", 200000u64) is .NeedConnect
+}
+
+test "settle penalizes disconnected and clears connected" {
+    let pool = PoolCore.new()
+    pool.attach(open_core("wss://up.com", 0u64))
+    pool.settle(["wss://up.com", "wss://down.com"], 0u64)
+    assert pool.ensure_action("wss://up.com", 1u64) is .Existing
+    assert pool.ensure_action("wss://down.com", 1u64) is .CoolingDown { .. }
+}
+
+test "publish actions dedup urls" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let pool = PoolCore.new()
+        pool.attach(open_core("wss://x.com", 0u64))
+        let evt = pool_signed_event("fan out")?
+        let actions = pool.publish_actions(["x.com", "wss://x.com", "wss://missing.com"], evt, 0u64)
+        assert actions.len() == 1u64
+        assert actions[0].0 == "wss://x.com"
+        assert actions[0].1.starts_with("[\"EVENT\",")
+        let outs = pool.feed("wss://x.com", "[\"OK\",\"${evt.id.hex()}\",true,\"\"]", 0u64)
+        assert outs.len() == 1u64
+        if outs[0] is .Ok { relay_url: u, ok: ok, .. } {
+            assert u == "wss://x.com"
+            assert ok
+        } else {
+            assert false
+        }
+    }
+}
+
+test "subscribe dedup and eose aggregation" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let pool = PoolCore.new()
+        pool.attach(open_core("wss://a.com", 0u64))
+        pool.attach(open_core("wss://b.com", 0u64))
+        let f = nostr.Filter.new()
+        let (pool_serial, actions) = pool.subscribe_actions(["a.com", "b.com"], f, "sub", std.u64.MAX, 0u64)
+        assert actions.len() == 2u64
+        let evt = pool_signed_event("dedup me")?
+        let frame = pool_event_frame("1:sub", evt)
+        let outs1 = pool.feed("wss://a.com", frame, 0u64)
+        assert outs1.len() == 1u64
+        if outs1[0] is .Event { pool_serial: ps, .. } {
+            assert ps == .Some(pool_serial)
+        } else {
+            assert false
+        }
+        // Same event from the second relay is deduplicated.
+        assert pool.feed("wss://b.com", frame, 0u64).is_empty()
+        let eose1 = pool.feed("wss://a.com", "[\"EOSE\",\"1:sub\"]", 0u64)
+        assert eose1.len() == 1u64
+        if eose1[0] is .Eose { all_eosed: all, .. } {
+            assert !all
+        } else {
+            assert false
+        }
+        let eose2 = pool.feed("wss://b.com", "[\"EOSE\",\"1:sub\"]", 0u64)
+        assert eose2.len() == 1u64
+        if eose2[0] is .Eose { all_eosed: all2, .. } {
+            assert all2
+        } else {
+            assert false
+        }
+        let closes = pool.unsubscribe_actions(pool_serial)
+        assert closes.len() == 2u64
+        assert !pool.has_sub(pool_serial)
+    }
+}
+
+test "auth cache dedup and expiry" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let pool = PoolCore.new()
+        let signed = pool_signed_event("auth")?
+        assert pool.auth_cached("wss://x.com", "chal", 1000u64) is .None
+        pool.record_auth("wss://x.com", "chal", signed, 1000u64)
+        if pool.auth_cached("x.com", "chal", 2000u64) is .Some(cached) {
+            assert cached.id == signed.id
+        } else {
+            assert false
+        }
+        assert pool.auth_cached("wss://x.com", "chal", 1000u64 + 300000u64) is .None
+        assert pool.auth_cached("wss://x.com", "other", 2000u64) is .None
+        // Empty challenge is never cached.
+        pool.record_auth("wss://x.com", "", signed, 1000u64)
+        assert pool.auth_cached("wss://x.com", "", 1000u64) is .None
+    }
+}

@@ -1,0 +1,264 @@
+// Sans-I/O relay core semantics from ../nostr/relay.go + subscription.go,
+// exercised without any socket.
+namespace nostr.transport
+
+priv fn signed_event(content: str) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.KindTextNote
+    evt.content = content.clone()
+    evt.created_at = nostr.Timestamp { secs: 1700000000i64 }
+    evt.sign(nostr.KeyOne)?
+    evt
+}
+
+priv fn event_frame(sub_id: str, evt: nostr.Event) -> str {
+    let s = "[\"EVENT\",\"${sub_id}\","
+    s.push(evt.to_json())
+    s.push("]")
+    s
+}
+
+priv fn kinds_filter(k: nostr.Kind) -> nostr.Filter {
+    let f = nostr.Filter.new()
+    f.kinds = .Some([k])
+    f
+}
+
+test "subscribe assigns serial and builds req" {
+    let core = RelayCore.new("x.com")
+    assert core.url == "wss://x.com"
+    core.mark_open(1000u64)
+    let (serial, frame) = core.subscribe(kinds_filter(nostr.KindTextNote), "test", false, std.u64.MAX, 1000u64)
+    assert serial == 1i64
+    assert frame == "[\"REQ\",\"1:test\",{\"kinds\":[1]}]"
+    let (serial2, frame2) = core.subscribe(kinds_filter(nostr.KindTextNote), "", false, std.u64.MAX, 1000u64)
+    assert serial2 == 2i64
+    assert frame2 == "[\"REQ\",\"2:\",{\"kinds\":[1]}]"
+    if core.subscription(1i64) is .Some(st) {
+        assert st.id == "1:test"
+    } else {
+        assert false
+    }
+}
+
+test "feed event eose closed lifecycle" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let core = RelayCore.new("wss://x.com")
+        core.mark_open(0u64)
+        let (serial, _) = core.subscribe(kinds_filter(nostr.KindTextNote), "t", false, std.u64.MAX, 0u64)
+        let evt = signed_event("hello")?
+        let outs = core.feed(event_frame("1:t", evt), 0u64)
+        assert outs.len() == 1u64
+        if outs[0] is .Event { serial: s, event: e } {
+            assert s == serial
+            assert e.id == evt.id
+        } else {
+            assert false
+        }
+        // Filter mismatch dropped.
+        let other = signed_event("other")?
+        other.kind = nostr.KindArticle
+        assert core.feed(event_frame("1:t", other), 0u64).is_empty()
+        // Bad signature dropped.
+        let bad = evt.clone()
+        bad.content = "tampered"
+        assert core.feed(event_frame("1:t", bad), 0u64).is_empty()
+        // Unknown subscription dropped.
+        assert core.feed(event_frame("99:x", evt), 0u64).is_empty()
+        // EOSE once, with hint.
+        let eose_outs = core.feed("[\"EOSE\",\"1:t\",[\"finish\"]]", 0u64)
+        assert eose_outs.len() == 1u64
+        if eose_outs[0] is .Eose { hint: h, .. } {
+            assert h == ["finish"]
+        } else {
+            assert false
+        }
+        assert core.feed("[\"EOSE\",\"1:t\"]", 0u64).is_empty()
+        // CLOSED removes the subscription.
+        let closed_outs = core.feed("[\"CLOSED\",\"1:t\",\"bye\"]", 0u64)
+        assert closed_outs.len() == 1u64
+        if closed_outs[0] is .Closed { reason: r, .. } {
+            assert r == "bye"
+        } else {
+            assert false
+        }
+        assert core.subscription(serial) is .None
+        assert core.unsubscribe(serial) is .None
+    }
+}
+
+test "assume valid skips signature check" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let core = RelayCore.new("wss://x.com")
+        core.assume_valid = true
+        core.mark_open(0u64)
+        let _ = core.subscribe(kinds_filter(nostr.KindTextNote), "t", false, std.u64.MAX, 0u64)
+        let evt = signed_event("x")?
+        evt.content = "tampered after signing"
+        assert core.feed(event_frame("1:t", evt), 0u64).len() == 1u64
+    }
+}
+
+test "unsubscribe sends close frame only when connected" {
+    let core = RelayCore.new("wss://x.com")
+    let (serial, _) = core.subscribe(kinds_filter(nostr.KindTextNote), "t", false, std.u64.MAX, 0u64)
+    assert core.unsubscribe(serial) is .None
+    core.mark_open(0u64)
+    let (serial2, _) = core.subscribe(kinds_filter(nostr.KindTextNote), "t", false, std.u64.MAX, 0u64)
+    assert core.unsubscribe(serial2) == .Some("[\"CLOSE\",\"2:t\"]")
+}
+
+test "publish ok tracking" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let core = RelayCore.new("wss://x.com")
+        core.mark_open(0u64)
+        let evt = signed_event("publish me")?
+        let frame = core.publish(evt)
+        assert frame.starts_with("[\"EVENT\",")
+        assert core.pending_ok_count(evt.id) == 1u64
+        let outs = core.feed("[\"OK\",\"${evt.id.hex()}\",true,\"\"]", 0u64)
+        assert outs.len() == 1u64
+        if outs[0] is .Ok { ok: ok, .. } {
+            assert ok
+        } else {
+            assert false
+        }
+        assert core.pending_ok_count(evt.id) == 0u64
+    }
+}
+
+test "auth challenge flow" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let core = RelayCore.new("wss://x.com")
+        core.mark_open(0u64)
+        let outs = core.feed("[\"AUTH\",\"chal-1\"]", 0u64)
+        assert outs.len() == 1u64
+        assert core.challenge == "chal-1"
+        let auth_evt = core.make_auth_event(nostr.Timestamp { secs: 1700000000i64 })
+        assert auth_evt.kind == nostr.KindClientAuthentication
+        assert auth_evt.tags.items[0].items[1] == "wss://x.com"
+        assert auth_evt.tags.items[1].items == ["challenge", "chal-1"]
+        auth_evt.sign(nostr.KeyOne)?
+        let frame = core.submit_auth(auth_evt)
+        assert frame.starts_with("[\"AUTH\",")
+        assert core.pending_ok_count(auth_evt.id) == 1u64
+        let ok_outs = core.feed("[\"OK\",\"${auth_evt.id.hex()}\",true,\"\"]", 0u64)
+        assert ok_outs.len() == 1u64
+    }
+}
+
+test "notice unknown and garbage frames" {
+    provide { nostr.Shim } {
+    let core = RelayCore.new("wss://x.com")
+    core.mark_open(0u64)
+    let outs = core.feed("[\"NOTICE\",\"hello relay\"]", 0u64)
+    assert outs.len() == 1u64
+    if outs[0] is .Notice(s) {
+        assert s == "hello relay"
+    } else {
+        assert false
+    }
+    let outs2 = core.feed("[\"FOO\",\"x\"]", 0u64)
+    assert outs2.len() == 1u64
+    if outs2[0] is .Unknown(s2) {
+        assert s2 == "[\"FOO\",\"x\"]"
+    } else {
+        assert false
+    }
+    assert core.feed("not json", 0u64).is_empty()
+    assert core.feed("[\"REQ\",\"x\"]", 0u64).is_empty()
+    }
+}
+
+test "count subscription" {
+    provide { nostr.Shim } {
+    let core = RelayCore.new("wss://x.com")
+    core.mark_open(0u64)
+    let (serial, frame) = core.subscribe(kinds_filter(nostr.KindTextNote), "c", true, std.u64.MAX, 0u64)
+    assert frame.starts_with("[\"COUNT\",")
+    let outs = core.feed("[\"COUNT\",\"1:c\",{\"count\":7}]", 0u64)
+    assert outs.len() == 1u64
+    if outs[0] is .Count { serial: s, count: c, .. } {
+        assert s == serial
+        assert c == 7u32
+    } else {
+        assert false
+    }
+    }
+}
+
+test "ping schedule and three strikes" {
+    let core = RelayCore.new("wss://x.com")
+    core.mark_open(0u64)
+    let _ = core.subscribe(kinds_filter(nostr.KindTextNote), "t", false, std.u64.MAX, 0u64)
+    let (a1, _) = core.pump(18999u64)
+    assert a1.is_empty()
+    let (a2, _) = core.pump(19000u64)
+    assert a2 == [nostr.transport.Action.Ping]
+    let (a3, _) = core.pump(19799u64)
+    assert a3.is_empty()
+    let (_, o4) = core.pump(19800u64)
+    assert o4.is_empty()
+    assert core.is_connected()
+    let (a5, _) = core.pump(38000u64)
+    assert a5 == [nostr.transport.Action.Ping]
+    let (_, _) = core.pump(38800u64)
+    let (a7, _) = core.pump(57000u64)
+    assert a7 == [nostr.transport.Action.Ping]
+    let (a8, o8) = core.pump(57800u64)
+    assert a8.len() == 1u64
+    if a8[0] is .Close { code: code, reason: r } {
+        assert code == 1000u16
+        assert r == "ping failed"
+    } else {
+        assert false
+    }
+    assert !core.is_connected()
+    assert o8.len() == 1u64
+}
+
+test "pong resets ping failures" {
+    let core = RelayCore.new("wss://x.com")
+    core.mark_open(0u64)
+    let (a1, _) = core.pump(19000u64)
+    assert a1 == [nostr.transport.Action.Ping]
+    core.note_pong()
+    let (_, _) = core.pump(19800u64)
+    assert core.is_connected()
+    let (a3, _) = core.pump(38000u64)
+    assert a3 == [nostr.transport.Action.Ping]
+    core.note_pong()
+    assert core.is_connected()
+}
+
+test "fake eose deadline" {
+    let core = RelayCore.new("wss://x.com")
+    core.mark_open(1000u64)
+    let _ = core.subscribe(kinds_filter(nostr.KindTextNote), "t", false, 0u64, 1000u64)
+    let (_, outs1) = core.pump(7999u64)
+    assert outs1.is_empty()
+    let (_, outs2) = core.pump(8000u64)
+    assert outs2.len() == 1u64
+    if outs2[0] is .Eose { serial: s, .. } {
+        assert s == 1i64
+    } else {
+        assert false
+    }
+    let core2 = RelayCore.new("wss://x.com")
+    core2.mark_open(0u64)
+    let _ = core2.subscribe(kinds_filter(nostr.KindTextNote), "t", false, std.u64.MAX, 0u64)
+    let (_, outs3) = core2.pump(100000000u64)
+    assert outs3.is_empty()
+}
+
+test "connection lost closes subscriptions" {
+    let core = RelayCore.new("wss://x.com")
+    core.mark_open(0u64)
+    let _ = core.subscribe(kinds_filter(nostr.KindTextNote), "a", false, std.u64.MAX, 0u64)
+    let _ = core.subscribe(kinds_filter(nostr.KindTextNote), "b", false, std.u64.MAX, 0u64)
+    let outs = core.connection_lost("socket died")
+    assert outs.len() == 2u64
+    assert !core.is_connected()
+    assert core.subscription(1i64) is .None
+    assert core.connection_lost("again").is_empty()
+}

@@ -1,0 +1,521 @@
+// Native socket shell over PoolCore: owns http.WsConn connections, pumps
+// them into the sans-I/O cores, and executes their actions. Synchronous
+// (publish/fetch drive the sockets with deadlines); subscribe/poll gives
+// streaming delivery. Ported behavior from ../nostr/pool.go + relay.go.
+namespace nostr.transport
+
+/// Native shell failures.
+@derive(Eq, Copy)
+pub enum RelayError {
+    ConnectFailed,
+    CoolingDown,
+    Disconnected,
+    Timeout,
+    AuthFailed,
+    Transport,
+}
+
+/// A pool of native relay connections plus the pure PoolCore state.
+/// The optional auth key signs NIP-42 AUTH events (deduplicated through
+/// the core's auth cache). Pool is structurally linear (it owns live
+/// sockets): consume it with `close` on every exit path — a bare `?`
+/// after creating a Pool leaks it statically, so fold failures into
+/// values or close before propagating.
+pub struct Pool {
+    pub core: nostr.transport.PoolCore,
+    conns: Vec<nostr.transport.ConnEntry>,
+    auth_key: Option<nostr.SecretKey>,
+    pending: Vec<nostr.transport.PoolOut>,
+}
+
+/// One live socket and its normalized URL. WsConn is structurally linear,
+/// so entries move in/out of the pool's Vec (swap-to-end + pop_linear).
+pub struct ConnEntry {
+    pub url: str,
+    pub conn: http.WsConn,
+}
+
+pub fn Pool.new() -> Pool {
+    Pool { core: nostr.transport.PoolCore.new(), conns: std.Vec.new_linear(), auth_key: .None, pending: [] }
+}
+
+pub fn Pool.with_auth(move auth_key: nostr.SecretKey) -> Pool {
+    Pool { core: nostr.transport.PoolCore.new(), conns: std.Vec.new_linear(), auth_key: .Some(auth_key), pending: [] }
+}
+
+pub fn Pool.is_connected(pool: Pool, url: str) -> bool {
+    pool.core.is_connected(url)
+}
+
+/// Drain outs queued by connection-loss handling inside send paths.
+pub fn Pool.drain_pending(mut pool: Pool) -> Vec<nostr.transport.PoolOut> {
+    std.mem.take(mut pool.pending)
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000u64
+}
+
+priv fn deadline_ns(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if timeout_ms > (std.u64.MAX - now) / 1000000u64 {
+        std.u64.MAX
+    } else {
+        now + timeout_ms * 1000000u64
+    }
+}
+
+priv fn Pool.take_conn(mut pool: Pool, url: str) -> Option<http.WsConn> {
+    let nm = nostr.normalize_url(url)
+    let view = pool.conns.view_linear()
+    let found: i64 = -1i64
+    for i in 0..view.len() {
+        if view[i].url == nm {
+            found = i.to_i64()
+        }
+    }
+    if found < 0i64 {
+        return .None
+    }
+    let idx = found.to_u64()
+    let last = pool.conns.len_linear() - 1u64
+    pool.conns.swap(idx, last)
+    let popped: Option<nostr.transport.ConnEntry> = try { Option.Some(pool.conns.pop_linear()?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    match popped {
+        .Some(entry) => {
+            let nostr.transport.ConnEntry { conn: c, url: _u } = entry
+            .Some(c)
+        }
+        .None => .None,
+    }
+}
+
+priv fn Pool.put_conn(mut pool: Pool, url: str, move conn: http.WsConn) {
+    pool.conns.push_linear(nostr.transport.ConnEntry { url: nostr.normalize_url(url), conn: move conn })
+}
+
+/// Ensure a connection to `url` (Go `EnsureRelay`): dials when needed,
+/// honors cooldowns, and penalizes failures. Returns false when the relay
+/// is cooling down or the dial failed.
+pub fn Pool.connect(mut pool: Pool, url: str, headers: Vec<(str, str)>, config: http.WsDialConfig) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let nm = nostr.normalize_url(url)
+    if nm == "" {
+        return false
+    }
+    match pool.core.ensure_action(nm, now_ms()) {
+        .Existing => return true,
+        .CoolingDown { .. } => return false,
+        .NeedConnect => {},
+    }
+    let has_ua = false
+    for h in headers {
+        if lower_str(h.0) == "user-agent" {
+            has_ua = true
+        }
+    }
+    let all_headers: Vec<(str, str)> = []
+    if !has_ua {
+        all_headers.push(("User-Agent", "nostr-blood"))
+    }
+    for h in headers {
+        all_headers.push(h.clone())
+    }
+    let conn = try { http.WsConn.connect(nm, all_headers.view_of(), .None, config)? } catch {
+        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => {
+            pool.core.penalize(nm, now_ms())
+            return false
+        }
+    }
+    let core = nostr.transport.RelayCore.new(nm)
+    core.mark_open(now_ms())
+    pool.core.attach(move core)
+    pool.put_conn(nm, move conn)
+    true
+}
+
+priv fn lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()),
+    }
+}
+
+priv fn Pool.send_text_to(mut pool: Pool, url: str, text: str, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let nm = nostr.normalize_url(url)
+    let conn = match pool.take_conn(nm) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let sent = try { conn.send_text(text, deadline_ns(timeout_ms))?; true } catch {
+        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => false,
+    }
+    if sent {
+        pool.put_conn(nm, move conn)
+        true
+    } else {
+        conn.abort()
+        let outs = pool.core.connection_lost(nm, "write failed")
+        for o in move outs {
+            pool.pending.push(o)
+        }
+        false
+    }
+}
+
+priv fn Pool.send_ping_to(mut pool: Pool, url: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let nm = nostr.normalize_url(url)
+    let conn = match pool.take_conn(nm) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let sent = try { conn.send_ping([], deadline_ns(5000u64))?; true } catch {
+        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => false,
+    }
+    if sent {
+        pool.put_conn(nm, move conn)
+        true
+    } else {
+        conn.abort()
+        let outs = pool.core.connection_lost(nm, "ping failed")
+        for o in move outs {
+            pool.pending.push(o)
+        }
+        false
+    }
+}
+
+priv fn Pool.close_conn(mut pool: Pool, url: str, code: u16, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let nm = nostr.normalize_url(url)
+    let conn = match pool.take_conn(nm) {
+        .Some(c) => c,
+        .None => return,
+    }
+    let close = try { http.WsClose.try_new(code, reason)? } catch {
+        http.WsError.BadUrl { .. } | http.WsError.BadHeader { .. } | http.WsError.BadUpgrade { .. } | http.WsError.BadAcceptKey | http.WsError.HeaderTooLarge { .. } | http.WsError.MaskedServerFrame | http.WsError.FragmentedControl | http.WsError.ControlTooLarge { .. } | http.WsError.UnexpectedContinuation | http.WsError.InterleavedDataFrame | http.WsError.InvalidUtf8 | http.WsError.TooLarge { .. } | http.WsError.MalformedFrame | http.WsError.InvalidState => {
+            conn.abort()
+            return
+        }
+    }
+    conn.close(close, 1000u64)
+}
+
+priv fn Pool.execute_actions(mut pool: Pool, url: str, actions: Vec<nostr.transport.Action>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for action in actions {
+        match action {
+            .SendText(text) => { let _sent = pool.send_text_to(url, text, 10000u64); },
+            .Ping => { let _sent = pool.send_ping_to(url); },
+            .Close { code, reason } => { pool.close_conn(url, code, reason) },
+        }
+    }
+}
+
+priv fn Pool.handle_auth_outs(mut pool: Pool, url: str, outs: Vec<nostr.transport.PoolOut>) -> () needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RelayError } {
+    if pool.auth_key is .None {
+        return
+    }
+    for out in outs {
+        if out is .AuthChallenge { challenge: ch, .. } {
+            pool.respond_auth(url, ch)?
+        }
+    }
+}
+
+priv fn Pool.respond_auth(mut pool: Pool, url: str, challenge: str) -> () needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RelayError } {
+    let sk = match pool.auth_key {
+        .Some(k) => k,
+        .None => return,
+    }
+    let now = now_ms()
+    if pool.core.auth_cached(url, challenge, now) is .Some(cached) {
+        if pool.core.submit_auth(url, cached) is .Some(frame) {
+            let _sent = pool.send_text_to(url, frame, 10000u64)
+        }
+        return
+    }
+    let evt = match pool.core.make_auth_event(url, nostr.Timestamp.now()) {
+        .Some(e) => e,
+        .None => return,
+    }
+    let signed = evt.clone()
+    try { signed.sign(sk)? } catch {
+        std.Malformed { .. } => fail RelayError.AuthFailed,
+        std.os.Errno { .. } => fail RelayError.Transport,
+    }
+    pool.core.record_auth(url, challenge, signed, now)
+    if pool.core.submit_auth(url, signed) is .Some(frame) {
+        let _sent = pool.send_text_to(url, frame, 10000u64)
+    }
+}
+
+/// Read at most one WebSocket event from `url` (waiting up to
+/// `timeout_ms`), feed it through the cores, run due core actions
+/// (pings, fake EOSE, AUTH replies), and return the translated outs.
+pub fn Pool.pump_url(mut pool: Pool, url: str, timeout_ms: u64) -> Vec<nostr.transport.PoolOut> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RelayError } {
+    let nm = nostr.normalize_url(url)
+    let conn = match pool.take_conn(nm) {
+        .Some(c) => c,
+        .None => return [],
+    }
+    let ev_opt = try { conn.next_event(deadline_ns(timeout_ms))? } catch {
+        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => .Some(http.WsEvent.Closed(http.WsClosed.Abnormal)),
+    }
+    let result: Vec<nostr.transport.PoolOut> = []
+    match ev_opt {
+        .None => {
+            pool.put_conn(nm, move conn)
+        }
+        .Some(http.WsEvent.Closed(_)) => {
+            conn.abort()
+            let outs = pool.core.connection_lost(nm, "closed")
+            for o in move outs {
+                result.push(o)
+            }
+            return result
+        }
+        .Some(http.WsEvent.Message(http.WsMessage.Text(text))) => {
+            pool.put_conn(nm, move conn)
+            let outs = pool.core.feed(nm, text, now_ms())
+            pool.handle_auth_outs(nm, outs)?
+            return outs
+        }
+        .Some(http.WsEvent.Message(http.WsMessage.Binary(bytes))) => {
+            pool.put_conn(nm, move conn)
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            let outs = pool.core.feed(nm, text, now_ms())
+            pool.handle_auth_outs(nm, outs)?
+            return outs
+        }
+        .Some(http.WsEvent.Pong(_)) => {
+            pool.put_conn(nm, move conn)
+            pool.core.note_pong(nm)
+        }
+        .Some(_) => {
+            pool.put_conn(nm, move conn)
+        }
+    }
+    let (actions, outs) = pool.core.pump_relay(nm, now_ms())
+    pool.execute_actions(nm, actions)
+    for o in move outs {
+        result.push(o)
+    }
+    result
+}
+
+/// Publish an event to several relays, waiting for each OK (Go
+/// `PublishMany`, synchronous form). `timeout_ms` 0 means Go's 7s.
+pub fn Pool.publish(mut pool: Pool, urls: Vec<str>, event: nostr.Event, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.transport.PublishResult> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { RelayError } {
+    let results: Vec<nostr.transport.PublishResult> = []
+    let pending: Vec<str> = []
+    for url in urls {
+        let nm = nostr.normalize_url(url)
+        let dup = false
+        for p in pending {
+            if p == nm { dup = true }
+        }
+        if dup {
+            continue
+        }
+        if !pool.connect(nm, [], config) {
+            results.push(nostr.transport.PublishResult { relay_url: nm, ok: false, reason: "connect failed" })
+            continue
+        }
+        let actions = pool.core.publish_actions([nm.clone()], event, now_ms())
+        for pair in actions {
+            let _sent = pool.send_text_to(pair.0, pair.1, 10000u64)
+        }
+        pending.push(nm)
+    }
+    let budget = if timeout_ms == 0u64 { 7000u64 } else { timeout_ms }
+    let deadline = saturating_add3(now_ms(), budget)
+    let done_urls: Vec<str> = []
+    while now_ms() < deadline {
+        for url in pending {
+            let is_done = false
+            for d in done_urls {
+                if d == url { is_done = true }
+            }
+            if is_done {
+                continue
+            }
+            let outs = pool.pump_url(url, 50u64)?
+            for out in outs {
+                if out is .Ok { event_id: id, ok: ok, reason: r, .. } {
+                    if id == event.id {
+                        results.push(nostr.transport.PublishResult { relay_url: url.clone(), ok, reason: r.clone() })
+                        done_urls.push(url.clone())
+                        is_done = true
+                    }
+                }
+            }
+        }
+        let remaining = false
+        for url in pending {
+            let is_done2 = false
+            for d in done_urls {
+                if d == url { is_done2 = true }
+            }
+            if !is_done2 {
+                remaining = true
+            }
+        }
+        if !remaining {
+            break
+        }
+    }
+    for url in pending {
+        let is_done3 = false
+        for d in done_urls {
+            if d == url { is_done3 = true }
+        }
+        if !is_done3 {
+            results.push(nostr.transport.PublishResult { relay_url: url.clone(), ok: false, reason: "timeout" })
+        }
+    }
+    pool.core.settle(urls, now_ms())
+    results
+}
+
+priv fn saturating_add3(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Fetch events from several relays until every relay has sent EOSE (or
+/// the deadline passes). Duplicates are removed by the pool core.
+pub fn Pool.fetch(mut pool: Pool, urls: Vec<str>, filter: nostr.Filter, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { RelayError } {
+    let connected_urls: Vec<str> = []
+    for url in urls {
+        let nm = nostr.normalize_url(url)
+        if pool.connect(nm, [], config) {
+            connected_urls.push(nm)
+        }
+    }
+    let events: Vec<nostr.Event> = []
+    if connected_urls.is_empty() {
+        return events
+    }
+    let (serial, actions) = pool.core.subscribe_actions(connected_urls, filter, "fetch", 0u64, now_ms())
+    for pair in actions {
+        let _sent = pool.send_text_to(pair.0, pair.1, 10000u64)
+    }
+    let budget = if timeout_ms == 0u64 { 7000u64 } else { timeout_ms }
+    let deadline = saturating_add3(now_ms(), budget)
+    let finished = false
+    while now_ms() < deadline && !finished {
+        for url in connected_urls {
+            let outs = pool.pump_url(url, 50u64)?
+            for out in outs {
+                match out {
+                    .Event { event, .. } => { events.push(event.clone()) },
+                    .Eose { all_eosed, .. } => {
+                        if all_eosed {
+                            finished = true
+                        }
+                    }
+                    _ => {},
+                }
+            }
+            if finished {
+                break
+            }
+        }
+    }
+    let closes = pool.core.unsubscribe_actions(serial)
+    for pair in closes {
+        let _sent = pool.send_text_to(pair.0, pair.1, 10000u64)
+    }
+    pool.core.settle(urls, now_ms())
+    events
+}
+
+/// Open a streaming subscription across relays; returns the pool serial.
+/// Deliveries are read with `poll`.
+pub fn Pool.subscribe(mut pool: Pool, urls: Vec<str>, filter: nostr.Filter, label: str, config: http.WsDialConfig) -> i64 needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let connected_urls: Vec<str> = []
+    for url in urls {
+        let nm = nostr.normalize_url(url)
+        if pool.connect(nm, [], config) {
+            connected_urls.push(nm)
+        }
+    }
+    let (serial, actions) = pool.core.subscribe_actions(connected_urls, filter, label, 0u64, now_ms())
+    for pair in actions {
+        let _sent = pool.send_text_to(pair.0, pair.1, 10000u64)
+    }
+    serial
+}
+
+/// Read pool outs for one subscription (and relay notices/OKs) for up to
+/// `timeout_ms`, pumping every relay the subscription is open on.
+pub fn Pool.poll(mut pool: Pool, pool_serial: i64, timeout_ms: u64) -> Vec<nostr.transport.PoolOut> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RelayError } {
+    let out: Vec<nostr.transport.PoolOut> = []
+    let urls = pool.core.sub_relay_urls(pool_serial)
+    let deadline = saturating_add3(now_ms(), timeout_ms)
+    while now_ms() < deadline {
+        for url in urls {
+            let outs = pool.pump_url(url, 50u64)?
+            for o in move outs {
+                out.push(o)
+            }
+        }
+        if timeout_ms == 0u64 {
+            break
+        }
+    }
+    out
+}
+
+/// Close a subscription everywhere (sends CLOSE frames).
+pub fn Pool.unsubscribe(mut pool: Pool, pool_serial: i64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let closes = pool.core.unsubscribe_actions(pool_serial)
+    for pair in closes {
+        let _sent = pool.send_text_to(pair.0, pair.1, 10000u64)
+    }
+}
+
+/// Close one relay connection and drop it from the pool.
+pub fn Pool.close_relay(mut pool: Pool, url: str, code: u16, reason: str) -> Vec<nostr.transport.PoolOut> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let nm = nostr.normalize_url(url)
+    let (actions, outs) = pool.core.close_relay(nm, code, reason)
+    pool.execute_actions(nm, actions)
+    outs
+}
+
+/// Close every relay connection and clear cooldown penalties.
+pub fn Pool.close(move pool: Pool, reason: str) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let _ = reason
+    loop {
+        let popped: Option<nostr.transport.ConnEntry> = try { Option.Some(pool.conns.pop_linear()?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        match move popped {
+            .Some(entry) => {
+                let nostr.transport.ConnEntry { conn: c, url: _u } = entry
+                c.close(http.WsClose.normal(), 1000u64)
+            }
+            .None => break,
+        }
+    }
+    pool.core.clear_all_cooldowns()
+    consume_pool(move pool)
+}
+
+priv fn consume_pool(move pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    pool.conns.drain_with { move entry => {
+        let nostr.transport.ConnEntry { conn: c, url: _u } = entry
+        c.abort()
+    } }
+}
