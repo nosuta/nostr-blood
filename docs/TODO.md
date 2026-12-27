@@ -27,12 +27,21 @@ then transport, then the long tail of NIPs, web last.
 
 ## Phase 1 — Core types (pure Blood)
 
-- [ ] `Event`, `Filter`, `Tags`, `Pointers`, envelopes, kinds.
-- [ ] Hand-written `Serialize()` — byte-exact vs Go (field order, escaping);
-      event ID hashing on top of it.
-- [ ] Port vectors: `../nostr/event_test.go`, `filter_test.go`,
-      `envelopes_test.go`, `normalize_test.go`, kinds/timestamp tests.
-      Gate: identical IDs/signatures on every vector.
+- [x] `Event`, `Filter`, `Tags`, `Pointers`, envelopes, kinds — plus the
+      `ID`/`PubKey`/`Sig`/`Timestamp` value types, `normalize_url` /
+      `normalize_ok_message`, `is_valid_relay_url`, and event ordering
+      helpers (`compare_event`, `is_older`).
+- [x] Hand-written `Serialize()` — byte-exact vs Go (field order, escaping),
+      verified against Go-measured vectors including control-character
+      cases; event ID hashing on top of it. JSON marshaling deliberately
+      uses the Go easyjson spellings instead (\b/\f as \u0008/\u000c,
+      U+2028/U+2029 escaped), which differ from `Serialize`.
+- [x] Port vectors: `../nostr/event_test.go`, `filter_test.go`,
+      `envelopes_test.go`, `normalize_test.go`, `tag_test.go`, `types_test.go`
+      (as `*_tests.blood`). Gate: identical IDs on every vector, and
+      signature *verification* over the vectors passes through the shim.
+      Signing/`Generate`/pubkey point-validation are Phase 2 (keys.go);
+      `NormalizeHTTPURL` is deferred to Phase 5 (nip05).
 
 ## Phase 2 — Keys and crypto core
 

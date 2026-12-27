@@ -1,0 +1,194 @@
+// Ported from ../nostr/filter_test.go.
+namespace nostr
+
+priv fn make_tag_map(pairs: Vec<(str, Vec<str>)>) -> TagMap {
+    let entries: Map<str, Vec<str>> = Map.new()
+    for pair in pairs {
+        entries.insert(pair.0.clone(), pair.1.clone())
+    }
+    TagMap { entries }
+}
+
+priv fn date_of(t: Timestamp) -> str {
+    std.time.format_civil(std.time.utc(t.to_std_time()), "%Y-%m-%d")
+}
+
+test "filter unmarshal" {
+    let raw = r##"{"ids": ["abc"],"#e":["zzz"],"#something":["nothing","bab"],"since":1644254609,"search":"test"}"##
+    let f = Filter.from_json(raw)?
+    assert f.since.secs != 0i64
+    assert date_of(f.since) == "2022-02-07"
+    assert f.until.secs == 0i64
+    if f.tags is .Some(tags) {
+        assert tags.entries.len() == 2u64
+        assert tags.get("something") == .Some(["nothing", "bab"])
+    } else {
+        assert false
+    }
+    assert f.search == "test"
+    assert !f.limit_zero
+}
+
+test "filter marshal" {
+    let f = Filter {
+        kinds: .Some([KindTextNote, KindRecommendServer, KindEncryptedDirectMessage]),
+        tags: .Some(make_tag_map([("fruit", ["banana", "mango"])])),
+        until: Timestamp { secs: 12345678i64 },
+        ..Filter.new()
+    }
+    assert f.to_json() == r##"{"kinds":[1,2,4],"until":12345678,"#fruit":["banana","mango"]}"##
+}
+
+test "filter unmarshal with limit zero" {
+    let raw = r##"{"ids": ["abc"],"#e":["zzz"],"limit":0,"#something":["nothing","bab"],"since":1644254609,"search":"test"}"##
+    let f = Filter.from_json(raw)?
+    assert f.since.secs != 0i64
+    assert date_of(f.since) == "2022-02-07"
+    assert f.until.secs == 0i64
+    if f.tags is .Some(tags) {
+        assert tags.entries.len() == 2u64
+        assert tags.get("something") == .Some(["nothing", "bab"])
+    } else {
+        assert false
+    }
+    assert f.search == "test"
+    assert f.limit_zero
+}
+
+test "filter marshal with limit zero" {
+    let f = Filter {
+        kinds: .Some([KindTextNote, KindRecommendServer, KindEncryptedDirectMessage]),
+        tags: .Some(make_tag_map([("fruit", ["banana", "mango"])])),
+        until: Timestamp { secs: 12345678i64 },
+        limit_zero: true,
+        ..Filter.new()
+    }
+    assert f.to_json() == r##"{"kinds":[1,2,4],"until":12345678,"limit":0,"#fruit":["banana","mango"]}"##
+}
+
+test "filter matching live" {
+    let f = Filter.from_json(r##"{"kinds":[1],"authors":["a8171781fd9e90ede3ea44ddca5d3abf828fe8eedeb0f3abb0dd3e563562e1fc","1d80e5588de010d137a67c42b03717595f5f510e73e42cfc48f31bae91844d59","ed4ca520e9929dfe9efdadf4011b53d30afd0678a09aa026927e60e7a45d9244"],"since":1677033299}"##)?
+    let ev = Event.from_json(r##"{"id":"5a127c9c931f392f6afc7fdb74e8be01c34035314735a6b97d2cf360d13cfb94","pubkey":"1d80e5588de010d137a67c42b03717595f5f510e73e42cfc48f31bae91844d59","created_at":1677033299,"kind":1,"tags":[["t","japan"]],"content":"If you like my art,I'd appreciate a coin or two!!\nZap is welcome!! Thanks.\n\n\n#japan #bitcoin #art #bananaart\nhttps://void.cat/d/CgM1bzDgHUCtiNNwfX9ajY.webp","sig":"828497508487ca1e374f6b4f2bba7487bc09fccd5cc0d1baa82846a944f8c5766918abf5878a580f1e6615de91f5b57a32e34c42ee2747c983aaf47dbf2a0255"}"##)?
+    assert f.matches(ev)
+}
+
+test "filter equality" {
+    let a1 = Filter { kinds: .Some([KindEncryptedDirectMessage, KindDeletion]), ..Filter.new() }
+    let b1 = Filter { kinds: .Some([KindEncryptedDirectMessage, KindDeletion]), ..Filter.new() }
+    assert filter_equal(a1, b1)
+    let a2 = Filter {
+        kinds: .Some([KindEncryptedDirectMessage, KindDeletion]),
+        tags: .Some(make_tag_map([("letter", ["a", "b"])])),
+        ..Filter.new()
+    }
+    let b2 = Filter {
+        kinds: .Some([KindEncryptedDirectMessage, KindDeletion]),
+        tags: .Some(make_tag_map([("letter", ["b", "a"])])),
+        ..Filter.new()
+    }
+    assert filter_equal(a2, b2)
+    let tm = Timestamp { secs: 1700000000i64 }
+    let a3 = Filter {
+        kinds: .Some([KindEncryptedDirectMessage, KindDeletion]),
+        tags: .Some(make_tag_map([("letter", ["a", "b"]), ("fruit", ["banana"])])),
+        since: tm,
+        ids: .Some([ID { bytes: [97u8; 32] }, ID { bytes: [98u8; 32] }]),
+        ..Filter.new()
+    }
+    let b3 = Filter {
+        kinds: .Some([KindDeletion, KindEncryptedDirectMessage]),
+        tags: .Some(make_tag_map([("letter", ["a", "b"]), ("fruit", ["banana"])])),
+        since: tm,
+        ids: .Some([ID { bytes: [97u8; 32] }, ID { bytes: [98u8; 32] }]),
+        ..Filter.new()
+    }
+    assert filter_equal(a3, b3)
+    let a4 = Filter { kinds: .Some([KindTextNote, KindEncryptedDirectMessage, KindDeletion]), ..Filter.new() }
+    let b4 = Filter { kinds: .Some([KindEncryptedDirectMessage, KindDeletion, KindRepost]), ..Filter.new() }
+    assert !filter_equal(a4, b4)
+}
+
+priv fn id_first_byte(n: u8) -> ID {
+    let b: [u8; 32] = [0u8; 32]
+    b[0u64] = n
+    ID { bytes: b }
+}
+
+test "filter clone" {
+    let flt = Filter {
+        kinds: .Some([Kind { v: 0u16 }, KindTextNote, KindRecommendServer, KindFollowList, KindEncryptedDirectMessage, KindDeletion, KindRepost, KindReaction, KindBadgeAward, Kind { v: 9u16 }]),
+        tags: .Some(make_tag_map([("letter", ["a", "b"]), ("fruit", ["banana"])])),
+        since: Timestamp { secs: 1700000000i64 },
+        ids: .Some([ID.must_from_hex("9894b4b5cb5166d23ee8899a4151cf0c66aec00bde101982a13b8e8ceb972df9")]),
+        ..Filter.new()
+    }
+    let clone = flt.clone()
+    assert filter_equal(flt, clone)
+    // Deep-copy check: mutating a clone's tag values must not affect flt.
+    let deep = flt.clone()
+    if deep.tags is .Some(tm) {
+        let entries = tm.entries.clone()
+        let letter_vals = entries.get_cloned("letter") ?? []
+        letter_vals.push("c")
+        entries.insert("letter", letter_vals)
+        deep.tags = .Some(TagMap { entries })
+    }
+    assert filter_equal(flt, deep) == false
+    assert filter_equal(flt, flt)
+    let clone1 = flt.clone()
+    let ids1: Vec<ID> = [ID.must_from_hex("88f0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")]
+    if clone1.ids is .Some(orig) {
+        for id in orig { ids1.push(id) }
+    }
+    clone1.ids = .Some(ids1)
+    assert !filter_equal(flt, clone1)
+    let clone3 = flt.clone()
+    if clone3.tags is .Some(tm) {
+        let entries = tm.entries.clone()
+        entries.insert("g", ["drt"])
+        clone3.tags = .Some(TagMap { entries })
+    }
+    assert !filter_equal(flt, clone3)
+    let clone4 = flt.clone()
+    clone4.since = Timestamp { secs: clone4.since.secs + 1i64 }
+    assert !filter_equal(flt, clone4)
+}
+
+test "theoretical limit" {
+    assert Filter { ids: .Some([id_first_byte(97u8), id_first_byte(98u8), id_first_byte(99u8), id_first_byte(100u8), id_first_byte(101u8), id_first_byte(102u8)]), ..Filter.new() }.get_theoretical_limit() == 6i64
+    assert Filter {
+        authors: .Some([PubKey { bytes: [97u8; 32] }, PubKey { bytes: [98u8; 32] }, PubKey { bytes: [99u8; 32] }]),
+        kinds: .Some([KindFollowList, KindProfileMetadata, KindRelayListMetadata]),
+        ..Filter.new()
+    }.get_theoretical_limit() == 9i64
+    assert Filter { authors: .Some([PubKey { bytes: [97u8; 32] }]), ..Filter.new() }.get_theoretical_limit() == std.i64.MAX
+    assert Filter {
+        authors: .Some([PubKey { bytes: [97u8; 32] }, PubKey { bytes: [98u8; 32] }, PubKey { bytes: [99u8; 32] }, PubKey { bytes: [100u8; 32] }]),
+        kinds: .Some([KindDMRelayList]),
+        ..Filter.new()
+    }.get_theoretical_limit() == 4i64
+    assert Filter {
+        limit: 18i64,
+        authors: .Some([PubKey { bytes: [97u8; 32] }, PubKey { bytes: [98u8; 32] }, PubKey { bytes: [99u8; 32] }, PubKey { bytes: [100u8; 32] }]),
+        kinds: .Some([KindDMRelayList]),
+        ..Filter.new()
+    }.get_theoretical_limit() == 4i64
+    assert Filter { limit_zero: true, ..Filter.new() }.get_theoretical_limit() == 0i64
+    assert Filter { limit: 18i64, ..Filter.new() }.get_theoretical_limit() == 18i64
+    assert Filter {
+        authors: .Some([PubKey { bytes: [97u8; 32] }, PubKey { bytes: [98u8; 32] }, PubKey { bytes: [99u8; 32] }, PubKey { bytes: [100u8; 32] }]),
+        ..Filter.new()
+    }.get_theoretical_limit() == std.i64.MAX
+    assert Filter { kinds: .Some([KindFollowList, KindProfileMetadata, KindRelayListMetadata]), ..Filter.new() }.get_theoretical_limit() == std.i64.MAX
+    assert Filter {
+        authors: .Some([PubKey { bytes: [97u8; 32] }, PubKey { bytes: [98u8; 32] }, PubKey { bytes: [99u8; 32] }, PubKey { bytes: [100u8; 32] }, PubKey { bytes: [101u8; 32] }, PubKey { bytes: [102u8; 32] }]),
+        kinds: .Some([KindArticle, KindDraftArticle]),
+        tags: .Some(make_tag_map([("d", ["aaa", "bbb"])])),
+        ..Filter.new()
+    }.get_theoretical_limit() == 24i64
+    assert Filter {
+        authors: .Some([PubKey { bytes: [97u8; 32] }, PubKey { bytes: [98u8; 32] }, PubKey { bytes: [99u8; 32] }, PubKey { bytes: [100u8; 32] }, PubKey { bytes: [101u8; 32] }, PubKey { bytes: [102u8; 32] }]),
+        kinds: .Some([KindArticle, KindDraftArticle]),
+        ..Filter.new()
+    }.get_theoretical_limit() == std.i64.MAX
+}

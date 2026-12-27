@@ -1,0 +1,120 @@
+// Event tags. Ported from ../nostr/tags.go.
+namespace nostr
+
+/// A single tag: a list of strings whose first item is the tag name.
+@derive(Eq, std.Hash)
+pub struct Tag { pub items: Vec<str> }
+
+pub fn Tag.new(items: Vec<str>) -> Tag { Tag { items: items.clone() } }
+
+pub fn Tag.len(tag: Tag) -> u64 { tag.items.len() }
+
+pub fn Tag.is_empty(tag: Tag) -> bool { tag.items.is_empty() }
+
+/// The item at `i`, or "" when out of range (Go index would panic; callers
+/// here only probe well-formed tags).
+pub fn Tag.at(tag: Tag, i: u64) -> view str {
+    match tag.items.get_view(i) {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+/// An event's tags, in order.
+@derive(Eq, std.Hash)
+pub struct Tags { pub items: Vec<Tag> }
+
+pub fn Tags.new(items: Vec<Tag>) -> Tags { Tags { items: items.clone() } }
+
+pub fn Tags.len(tags: Tags) -> u64 { tags.items.len() }
+
+pub fn Tags.is_empty(tags: Tags) -> bool { tags.items.is_empty() }
+
+/// The first "d" tag value, or "" (Go `GetD`).
+pub fn Tags.get_d(tags: Tags) -> str {
+    for tag in tags.items {
+        if tag.items.len() >= 2u64 && tag.items[0] == "d" {
+            return tag.items[1].clone()
+        }
+    }
+    ""
+}
+
+/// Whether any tag has the given key, with or without a value (Go `Has`).
+pub fn Tags.has(tags: Tags, key: str) -> bool {
+    for tag in tags.items {
+        if tag.items.len() >= 1u64 && tag.items[0] == key {
+            return true
+        }
+    }
+    false
+}
+
+/// The first tag with the given key that has at least one value (Go `Find`).
+pub fn Tags.find(tags: Tags, key: str) -> Option<Tag> {
+    for tag in tags.items {
+        if tag.items.len() >= 2u64 && tag.items[0] == key {
+            return .Some(tag.clone())
+        }
+    }
+    .None
+}
+
+/// All tags with the given key that have at least one value (Go `FindAll`).
+pub fn Tags.find_all(tags: Tags, key: str) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for tag in tags.items {
+        if tag.items.len() >= 2u64 && tag.items[0] == key {
+            out.push(tag.clone())
+        }
+    }
+    out
+}
+
+/// The first tag with the given key and second-item value (Go `FindWithValue`).
+pub fn Tags.find_with_value(tags: Tags, key: str, value: str) -> Option<Tag> {
+    for tag in tags.items {
+        if tag.items.len() >= 2u64 && tag.items[0] == key && tag.items[1] == value {
+            return .Some(tag.clone())
+        }
+    }
+    .None
+}
+
+/// The last tag with the given key that has at least one value (Go `FindLast`).
+pub fn Tags.find_last(tags: Tags, key: str) -> Option<Tag> {
+    let i: u64 = tags.items.len()
+    while i > 0u64 {
+        i -= 1u64
+        let tag = tags.items[i]
+        if tag.items.len() >= 2u64 && tag.items[0] == key {
+            return .Some(tag.clone())
+        }
+    }
+    .None
+}
+
+/// The last tag with the given key and second-item value (Go `FindLastWithValue`).
+pub fn Tags.find_last_with_value(tags: Tags, key: str, value: str) -> Option<Tag> {
+    let i: u64 = tags.items.len()
+    while i > 0u64 {
+        i -= 1u64
+        let tag = tags.items[i]
+        if tag.items.len() >= 2u64 && tag.items[0] == key && tag.items[1] == value {
+            return .Some(tag.clone())
+        }
+    }
+    .None
+}
+
+/// Whether any tag named `tag_name` has a second item in `values` (Go `ContainsAny`).
+pub fn Tags.contains_any(tags: Tags, tag_name: str, values: Vec<str>) -> bool {
+    for tag in tags.items {
+        if tag.items.len() < 2u64 { continue }
+        if tag.items[0] != tag_name { continue }
+        for v in values {
+            if tag.items[1] == v { return true }
+        }
+    }
+    false
+}

@@ -5,11 +5,7 @@
 // scripts/check-all.sh and run.mjs).
 namespace nostr
 
-extern service Shim {
-    fn pubkey(sk: [u8], @ptr mut out: [u8]) -> i32 = "shim_pubkey"
-    fn sign(msg32: [u8], sk: [u8], @ptr aux32: [u8], @ptr mut sig: [u8]) -> i32 = "shim_schnorr_sign"
-    fn verify(@ptr sig: [u8], msg32: [u8], pub32: [u8]) -> i32 = "shim_schnorr_verify"
-}
+// The Shim extern service is declared in crypto_shim.blood.
 
 priv fn key1() -> Vec<u8> {
     let v: Vec<u8> = []

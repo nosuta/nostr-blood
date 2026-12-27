@@ -1,0 +1,264 @@
+// Nostr events. Ported from ../nostr/event.go and event_methods.go.
+//
+// Serialize() is byte-exact with the Go implementation (NIP-01): it feeds the
+// SHA-256 event ID, so field order and string escaping must not drift. The
+// JSON encoding matches the Go easyjson output field-for-field, including
+// omitting zero id/pubkey/sig.
+namespace nostr
+
+@derive(Eq, std.Hash)
+pub struct Event {
+    pub id: ID,
+    pub pubkey: PubKey,
+    pub created_at: Timestamp,
+    pub kind: Kind,
+    pub tags: Tags,
+    pub content: str,
+    pub sig: Sig,
+}
+
+pub fn Event.new() -> Event {
+    Event {
+        id: ZeroID,
+        pubkey: ZeroPK,
+        created_at: Timestamp { secs: 0i64 },
+        kind: ZeroKind,
+        tags: Tags { items: [] },
+        content: "",
+        sig: ZeroSig,
+    }
+}
+
+/// The NIP-01 serialization hashed for the event ID (Go `Serialize`).
+pub fn Event.serialize(evt: Event) -> Vec<u8> {
+    let dst = std.bytes.Bytes.with_capacity(100u64 + evt.content.len() + evt.tags.items.len() * 80u64)
+    dst.push_str("[0,\"")
+    dst.push_str(evt.pubkey.hex())
+    dst.push_str("\",")
+    dst.push_i64(evt.created_at.secs)
+    dst.push_byte(44u8)
+    dst.push_u64(evt.kind.v.to_u64())
+    dst.push_byte(44u8)
+    dst.push_byte(91u8)
+    let first_tag = true
+    for tag in evt.tags.items {
+        if first_tag {
+            first_tag = false
+        } else {
+            dst.push_byte(44u8)
+        }
+        dst.push_byte(91u8)
+        let first_item = true
+        for s in tag.items {
+            if first_item {
+                first_item = false
+            } else {
+                dst.push_byte(44u8)
+            }
+            escape_json_string(mut dst, s)
+        }
+        dst.push_byte(93u8)
+    }
+    dst.push_byte(93u8)
+    dst.push_byte(44u8)
+    escape_json_string(mut dst, evt.content)
+    dst.push_byte(93u8)
+    dst.into_vec()
+}
+
+/// The event ID: SHA-256 of the serialization (Go `GetID`).
+pub fn Event.get_id(evt: Event) -> ID {
+    ID { bytes: std.crypto.sha256(evt.serialize()) }
+}
+
+pub fn Event.check_id(evt: Event) -> bool {
+    evt.get_id() == evt.id
+}
+
+/// Schnorr signature check over the recomputed body hash (Go
+/// `VerifySignature`); needs the libsecp256k1 shim.
+pub fn Event.verify_signature(evt: Event) -> bool needs { Shim } {
+    let hash: [u8; 32] = std.crypto.sha256(evt.serialize())
+    Shim.verify(evt.sig.bytes, hash, evt.pubkey.bytes) == 1i32
+}
+
+/// Combined ID + signature check, serializing once (Go
+/// `VerifyIDAndSignature`).
+pub fn Event.verify_id_and_signature(evt: Event) -> bool needs { Shim } {
+    let hash: [u8; 32] = std.crypto.sha256(evt.serialize())
+    if (ID { bytes: hash }) != evt.id { return false }
+    Shim.verify(evt.sig.bytes, hash, evt.pubkey.bytes) == 1i32
+}
+
+/// The Go easyjson event encoding (Go `Event.String()` / MarshalJSON).
+pub fn Event.to_json(evt: Event) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + evt.content.len())
+    out.push_str("{\"kind\":")
+    out.push_u64(evt.kind.v.to_u64())
+    if evt.id != ZeroID {
+        out.push_str(",\"id\":\"")
+        out.push_str(evt.id.hex())
+        out.push_byte(34u8)
+    }
+    if evt.pubkey != ZeroPK {
+        out.push_str(",\"pubkey\":\"")
+        out.push_str(evt.pubkey.hex())
+        out.push_byte(34u8)
+    }
+    out.push_str(",\"created_at\":")
+    out.push_i64(evt.created_at.secs)
+    out.push_str(",\"tags\":[")
+    let first_tag = true
+    for tag in evt.tags.items {
+        if first_tag {
+            first_tag = false
+        } else {
+            out.push_byte(44u8)
+        }
+        out.push_byte(91u8)
+        let first_item = true
+        for s in tag.items {
+            if first_item {
+                first_item = false
+            } else {
+                out.push_byte(44u8)
+            }
+            escape_json_marshal_string(mut out, s)
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str("],\"content\":")
+    escape_json_marshal_string(mut out, evt.content)
+    if evt.sig != ZeroSig {
+        out.push_str(",\"sig\":\"")
+        out.push_str(evt.sig.hex())
+        out.push_byte(34u8)
+    }
+    out.push_byte(125u8)
+    bytes_to_owned_str(out)
+}
+
+priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of())
+    }
+}
+
+/// Parse an event from its JSON object encoding (Go easyjson decode).
+///
+/// Unknown fields are skipped; `null` fields leave the zero value. Hex
+/// fields whose string is not exactly 64 (id/pubkey) or 128 (sig) chars are
+/// left zero, matching the Go decoder; invalid hex in a correctly-sized
+/// field fails Malformed.
+pub fn Event.from_json(text: str) -> Event fails { std.json.Bad, std.Malformed } {
+    let p = std.json.Pull.new(text)
+    event_from_pull(mut p)?
+}
+
+priv fn event_from_pull(mut p: std.json.Pull) -> Event fails { std.json.Bad, std.Malformed } {
+    let evt = Event.new()
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return evt
+    }
+    p.enter_object()?
+    loop {
+        let key = p.next_field_key()?
+        if key is .Some(raw) {
+            let k = std.json.key_str(raw)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                continue
+            }
+            match k {
+                "id" => {
+                    let s = p.read_str()?
+                    if s.len() == 64u64 { evt.id = ID.from_hex(s)? }
+                }
+                "pubkey" => {
+                    let s = p.read_str()?
+                    if s.len() == 64u64 { evt.pubkey = PubKey.from_hex(s)? }
+                }
+                "created_at" => {
+                    evt.created_at = Timestamp { secs: p.read_i64()? }
+                }
+                "kind" => {
+                    evt.kind = Kind.wrap_i64(p.read_i64()?)
+                }
+                "tags" => {
+                    evt.tags = tags_from_pull(mut p)?
+                }
+                "content" => {
+                    evt.content = p.read_str()?
+                }
+                "sig" => {
+                    let s = p.read_str()?
+                    if s.len() == 128u64 { evt.sig = Sig.from_hex(s)? }
+                }
+                _ => {
+                    p.skip_value()?
+                }
+            }
+        } else {
+            break
+        }
+    }
+    evt
+}
+
+priv fn tags_from_pull(mut p: std.json.Pull) -> Tags fails { std.json.Bad } {
+    let items: Vec<Tag> = []
+    p.enter_array()?
+    loop {
+        let e = p.next_elem_kind()?
+        if e is .Some(_) {
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                items.push(Tag { items: [] })
+            } else {
+                let tag_items: Vec<str> = []
+                p.enter_array()?
+                loop {
+                    let ie = p.next_elem_kind()?
+                    if ie is .Some(_) {
+                        if p.peek_kind()? is .Null {
+                            p.read_null()?
+                            tag_items.push("")
+                        } else {
+                            tag_items.push(p.read_str()?)
+                        }
+                    } else {
+                        break
+                    }
+                }
+                items.push(Tag { items: tag_items })
+            }
+        } else {
+            break
+        }
+    }
+    Tags { items }
+}
+
+/// Ascending event order by (created_at, id) (Go `CompareEvent`).
+pub fn compare_event(a: Event, b: Event) -> std.Ordering {
+    if a.created_at.secs == b.created_at.secs {
+        return std.bytes.cmp(a.id.bytes, b.id.bytes)
+    }
+    a.created_at.secs.cmp(b.created_at.secs)
+}
+
+/// Go `CompareEventReverse`, mirroring its (b, a) parameter order literally.
+pub fn compare_event_reverse(b: Event, a: Event) -> std.Ordering {
+    if a.created_at.secs == b.created_at.secs {
+        return std.bytes.cmp(a.id.bytes, b.id.bytes)
+    }
+    a.created_at.secs.cmp(b.created_at.secs)
+}
+
+/// Go `IsOlder`: earlier created_at, or same created_at with a greater ID.
+pub fn is_older(previous: Event, next: Event) -> bool {
+    previous.created_at.secs < next.created_at.secs ||
+        (previous.created_at.secs == next.created_at.secs &&
+            std.bytes.cmp(previous.id.bytes, next.id.bytes) is .Greater)
+}

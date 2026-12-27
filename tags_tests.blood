@@ -1,0 +1,28 @@
+// Ported from ../nostr/tag_test.go.
+namespace nostr
+
+test "tag helpers" {
+    let tags = Tags {
+        items: [
+            Tag { items: ["x"] },
+            Tag { items: ["p", "abcdef", "wss://x.com"] },
+            Tag { items: ["p", "123456", "wss://y.com"] },
+            Tag { items: ["e", "eeeeee"] },
+            Tag { items: ["e", "ffffff"] },
+        ],
+    }
+    assert tags.find("x") is .None
+    assert tags.find_with_value("p", "abcdef") is .Some(_)
+    if tags.find_last("e") is .Some(last) {
+        assert last.items[1] == "ffffff"
+    } else {
+        assert false
+    }
+    assert tags.find_all("e").len() == 2u64
+    assert tags.get_d() == ""
+    assert tags.has("x")
+    assert tags.has("p")
+    assert !tags.has("zzz")
+    assert tags.contains_any("p", ["123456"])
+    assert !tags.contains_any("p", ["nope"])
+}

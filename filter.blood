@@ -1,0 +1,400 @@
+// Relay subscription filters. Ported from ../nostr/filter.go and the
+// easyjson codec in filter_easyjson.go.
+//
+// Slice/map fields are Option<...> to preserve Go's nil-vs-empty distinction:
+// a missing field matches everything, a present-but-empty list matches
+// nothing (and GetTheoreticalLimit distinguishes them too).
+namespace nostr
+
+/// Filter tag constraints, keyed by tag name without the `#` prefix.
+/// Insertion order is preserved, which fixes the JSON field order below.
+@derive(Eq)
+pub struct TagMap { pub entries: Map<str, Vec<str>> }
+
+pub fn TagMap.new() -> TagMap { TagMap { entries: Map.new() } }
+
+pub fn TagMap.len(m: TagMap) -> u64 { m.entries.len() }
+
+pub fn TagMap.is_empty(m: TagMap) -> bool { m.entries.is_empty() }
+
+pub fn TagMap.get(m: TagMap, key: str) -> Option<Vec<str>> {
+    m.entries.get_cloned(key)
+}
+
+pub fn TagMap.contains(m: TagMap, key: str) -> bool { m.entries.contains(key) }
+
+@derive(Eq)
+pub struct Filter {
+    pub ids: Option<Vec<ID>>,
+    pub kinds: Option<Vec<Kind>>,
+    pub authors: Option<Vec<PubKey>>,
+    pub tags: Option<TagMap>,
+    pub since: Timestamp,
+    pub until: Timestamp,
+    pub limit: i64,
+    pub search: str,
+    /// True when the filter carried an explicit `"limit": 0` (Go `LimitZero`).
+    pub limit_zero: bool,
+}
+
+pub fn Filter.new() -> Filter {
+    Filter {
+        ids: .None,
+        kinds: .None,
+        authors: .None,
+        tags: .None,
+        since: Timestamp { secs: 0i64 },
+        until: Timestamp { secs: 0i64 },
+        limit: 0i64,
+        search: "",
+        limit_zero: false,
+    }
+}
+
+pub fn Filter.matches(f: Filter, evt: Event) -> bool {
+    if !f.matches_ignoring_timestamp_constraints(evt) { return false }
+    if f.since.secs != 0i64 && evt.created_at.secs < f.since.secs { return false }
+    if f.until.secs != 0i64 && evt.created_at.secs > f.until.secs { return false }
+    true
+}
+
+pub fn Filter.matches_ignoring_timestamp_constraints(f: Filter, evt: Event) -> bool {
+    if f.ids is .Some(ids) {
+        if !id_contains(ids, evt.id) { return false }
+    }
+    if f.kinds is .Some(kinds) {
+        let found = false
+        for k in kinds {
+            if k == evt.kind { found = true }
+        }
+        if !found { return false }
+    }
+    if f.authors is .Some(authors) {
+        if !pubkey_contains(authors, evt.pubkey) { return false }
+    }
+    if f.tags is .Some(tags) {
+        for key in tags.entries.keys_view() {
+            let values = tags.entries.get_cloned(key) ?? []
+            if !evt.tags.contains_any(key, values) { return false }
+        }
+    }
+    true
+}
+
+/// Go `FilterEqual`. Note the Go quirks preserved here: list comparison is
+/// "same length and every element of the first occurs in the second" (not a
+/// multiset comparison), and `limit` is not compared.
+pub fn filter_equal(a: Filter, b: Filter) -> bool {
+    if !similar_kinds(a.kinds, b.kinds) { return false }
+    if !similar_ids(a.ids, b.ids) { return false }
+    if !similar_pubkeys(a.authors, b.authors) { return false }
+    let a_tags_len = opt_tags_len(a.tags)
+    let b_tags_len = opt_tags_len(b.tags)
+    if a_tags_len != b_tags_len { return false }
+    if a.tags is .Some(at) {
+        for key in at.entries.keys_view() {
+            let av = at.entries.get_cloned(key) ?? []
+            let bv_opt: Option<Vec<str>> = match b.tags {
+                .Some(bt) => bt.entries.get_cloned(key),
+                .None => .None,
+            }
+            let bv = match bv_opt {
+                .Some(v) => v,
+                .None => return false,
+            }
+            if !similar_strs(av, bv) { return false }
+        }
+    }
+    if a.since.secs != b.since.secs { return false }
+    if a.until.secs != b.until.secs { return false }
+    if a.search != b.search { return false }
+    if a.limit_zero != b.limit_zero { return false }
+    true
+}
+
+priv fn opt_tags_len(tags: Option<TagMap>) -> u64 {
+    match tags {
+        .Some(t) => t.entries.len(),
+        .None => 0u64,
+    }
+}
+
+priv fn similar_strs(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let found = false
+        for y in b {
+            if x == y { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn similar_kinds(a: Option<Vec<Kind>>, b: Option<Vec<Kind>>) -> bool {
+    let av = a ?? []
+    let bv = b ?? []
+    if av.len() != bv.len() { return false }
+    for x in av {
+        let found = false
+        for y in bv {
+            if x == y { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn similar_ids(a: Option<Vec<ID>>, b: Option<Vec<ID>>) -> bool {
+    let av = a ?? []
+    let bv = b ?? []
+    if av.len() != bv.len() { return false }
+    for x in av {
+        let found = false
+        for y in bv {
+            if x == y { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn similar_pubkeys(a: Option<Vec<PubKey>>, b: Option<Vec<PubKey>>) -> bool {
+    let av = a ?? []
+    let bv = b ?? []
+    if av.len() != bv.len() { return false }
+    for x in av {
+        let found = false
+        for y in bv {
+            if x == y { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Go `GetTheoreticalLimit`. Returns std.i64.MAX when unbounded.
+pub fn Filter.get_theoretical_limit(f: Filter) -> i64 {
+    if f.ids is .Some(ids) {
+        return ids.len().to_i64()
+    }
+    if f.authors is .Some(authors) {
+        if f.kinds is .Some(kinds) {
+            let all_replaceable = true
+            for k in kinds {
+                if !k.is_replaceable() { all_replaceable = false }
+            }
+            if all_replaceable {
+                return authors.len().to_i64() * kinds.len().to_i64()
+            }
+            if f.tags is .Some(tags) {
+                if tags.entries.get_view("d") is .Some(dvals) {
+                    if dvals.len() > 0u64 {
+                        let all_addressable = true
+                        for k in kinds {
+                            if !k.is_addressable() { all_addressable = false }
+                        }
+                        if all_addressable {
+                            return authors.len().to_i64() * kinds.len().to_i64() * dvals.len().to_i64()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if f.limit > 0i64 { return f.limit }
+    if f.limit_zero { return 0i64 }
+    std.i64.MAX
+}
+
+/// The Go easyjson filter encoding: ids, kinds, authors, since, until,
+/// limit, search, then `#tag` fields in insertion order; empty values omitted.
+pub fn Filter.to_json(f: Filter) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    if f.ids is .Some(ids) {
+        if ids.len() > 0u64 {
+            first = false
+            out.push_str("\"ids\":[")
+            let first_item = true
+            for id in ids {
+                if first_item { first_item = false } else { out.push_byte(44u8) }
+                out.push_byte(34u8)
+                out.push_str(id.hex())
+                out.push_byte(34u8)
+            }
+            out.push_byte(93u8)
+        }
+    }
+    if f.kinds is .Some(kinds) {
+        if kinds.len() > 0u64 {
+            if first { first = false } else { out.push_byte(44u8) }
+            out.push_str("\"kinds\":[")
+            let first_item = true
+            for k in kinds {
+                if first_item { first_item = false } else { out.push_byte(44u8) }
+                out.push_u64(k.v.to_u64())
+            }
+            out.push_byte(93u8)
+        }
+    }
+    if f.authors is .Some(authors) {
+        if authors.len() > 0u64 {
+            if first { first = false } else { out.push_byte(44u8) }
+            out.push_str("\"authors\":[")
+            let first_item = true
+            for pk in authors {
+                if first_item { first_item = false } else { out.push_byte(44u8) }
+                out.push_byte(34u8)
+                out.push_str(pk.hex())
+                out.push_byte(34u8)
+            }
+            out.push_byte(93u8)
+        }
+    }
+    if f.since.secs != 0i64 {
+        if first { first = false } else { out.push_byte(44u8) }
+        out.push_str("\"since\":")
+        out.push_i64(f.since.secs)
+    }
+    if f.until.secs != 0i64 {
+        if first { first = false } else { out.push_byte(44u8) }
+        out.push_str("\"until\":")
+        out.push_i64(f.until.secs)
+    }
+    if f.limit != 0i64 || f.limit_zero {
+        if first { first = false } else { out.push_byte(44u8) }
+        out.push_str("\"limit\":")
+        out.push_i64(f.limit)
+    }
+    if f.search != "" {
+        if first { first = false } else { out.push_byte(44u8) }
+        out.push_str("\"search\":")
+        escape_json_marshal_string(mut out, f.search)
+    }
+    if f.tags is .Some(tags) {
+        for key in tags.entries.keys_view() {
+            if first { first = false } else { out.push_byte(44u8) }
+            let name = "#${key}"
+            escape_json_marshal_string(mut out, name)
+            out.push_byte(58u8)
+            out.push_byte(91u8)
+            let values = tags.entries.get_cloned(key) ?? []
+            let first_item = true
+            for v in values {
+                if first_item { first_item = false } else { out.push_byte(44u8) }
+                escape_json_marshal_string(mut out, v)
+            }
+            out.push_byte(93u8)
+        }
+    }
+    out.push_byte(125u8)
+    bytes_to_owned_str(out)
+}
+
+pub fn Filter.from_json(text: str) -> Filter fails { std.json.Bad, std.Malformed } {
+    let p = std.json.Pull.new(text)
+    filter_from_pull(mut p)?
+}
+
+priv fn filter_from_pull(mut p: std.json.Pull) -> Filter fails { std.json.Bad, std.Malformed } {
+    let f = Filter.new()
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return f
+    }
+    p.enter_object()?
+    let collected_tags: Map<str, Vec<str>> = Map.new()
+    let seen_tags = false
+    loop {
+        let key = p.next_field_key()?
+        if key is .Some(raw) {
+            let k = std.json.key_str(raw)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                continue
+            }
+            match k {
+                "ids" => {
+                    let strs = str_array_from_pull(mut p)?
+                    let ids: Vec<ID> = []
+                    for s in strs {
+                        if s.len() == 64u64 {
+                            ids.push(ID.from_hex(s)?)
+                        } else {
+                            ids.push(ZeroID)
+                        }
+                    }
+                    f.ids = .Some(ids)
+                }
+                "kinds" => {
+                    let kinds: Vec<Kind> = []
+                    p.enter_array()?
+                    loop {
+                        let e = p.next_elem_kind()?
+                        if e is .Some(_) {
+                            kinds.push(Kind.wrap_i64(p.read_i64()?))
+                        } else {
+                            break
+                        }
+                    }
+                    f.kinds = .Some(kinds)
+                }
+                "authors" => {
+                    let strs = str_array_from_pull(mut p)?
+                    let pks: Vec<PubKey> = []
+                    for s in strs {
+                        if s.len() == 64u64 {
+                            pks.push(PubKey.from_hex(s)?)
+                        } else {
+                            pks.push(ZeroPK)
+                        }
+                    }
+                    f.authors = .Some(pks)
+                }
+                "since" => { f.since = Timestamp { secs: p.read_i64()? } }
+                "until" => { f.until = Timestamp { secs: p.read_i64()? } }
+                "limit" => {
+                    f.limit = p.read_i64()?
+                    f.limit_zero = f.limit == 0i64
+                }
+                "search" => { f.search = p.read_str()? }
+                _ => {
+                    if k.len() > 1u64 && k.byte(0u64) == 35u8 {
+                        let values = str_array_from_pull(mut p)?
+                        seen_tags = true
+                        collected_tags.insert(k[1..].clone(), values)
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            }
+        } else {
+            break
+        }
+    }
+    if seen_tags {
+        f.tags = .Some(TagMap { entries: collected_tags })
+    }
+    f
+}
+
+priv fn str_array_from_pull(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    p.enter_array()?
+    loop {
+        let e = p.next_elem_kind()?
+        if e is .Some(_) {
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                out.push("")
+            } else {
+                out.push(p.read_str()?)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}

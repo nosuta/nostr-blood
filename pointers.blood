@@ -1,0 +1,189 @@
+// Event/profile/entity pointers. Ported from ../nostr/pointers.go.
+namespace nostr
+
+/// A pointer to a nostr profile (a pubkey, plus relay hints).
+@derive(Eq, std.Hash)
+pub struct ProfilePointer {
+    pub pubkey: PubKey,
+    pub relays: Vec<str>,
+}
+
+pub fn ProfilePointer.new(pubkey: PubKey) -> ProfilePointer {
+    ProfilePointer { pubkey, relays: [] }
+}
+
+/// Build a ProfilePointer from a "p" tag (the tag name is not checked).
+pub fn profile_pointer_from_tag(tag: Tag) -> ProfilePointer fails { std.Malformed } {
+    let pk_s = match tag.items.get_view(1u64) {
+        .Some(v) => v.clone(),
+        .None => fail std.Malformed { at: 0 },
+    }
+    let pointer = ProfilePointer { pubkey: PubKey.from_hex(pk_s)?, relays: [] }
+    if tag.items.len() > 2u64 {
+        let relay = tag.items[2].clone()
+        if is_valid_relay_url(relay) {
+            pointer.relays = [relay]
+        }
+    }
+    pointer
+}
+
+/// Go `ProfilePointer.MatchesEvent` always returns false.
+pub fn ProfilePointer.matches_event(p: ProfilePointer, evt: Event) -> bool {
+    let _ = evt
+    false
+}
+
+pub fn ProfilePointer.as_filter(p: ProfilePointer) -> Filter {
+    let f = Filter.new()
+    f.authors = .Some([p.pubkey])
+    f
+}
+
+pub fn ProfilePointer.as_tag_reference(p: ProfilePointer) -> str { p.pubkey.hex() }
+
+pub fn ProfilePointer.as_tag(p: ProfilePointer) -> Tag {
+    if p.relays.len() > 0u64 {
+        Tag { items: ["p", p.pubkey.hex(), p.relays[0].clone()] }
+    } else {
+        Tag { items: ["p", p.pubkey.hex()] }
+    }
+}
+
+/// A pointer to a nostr event.
+@derive(Eq, std.Hash)
+pub struct EventPointer {
+    pub id: ID,
+    pub relays: Vec<str>,
+    pub author: PubKey,
+    pub kind: Kind,
+}
+
+pub fn EventPointer.new(id: ID) -> EventPointer {
+    EventPointer { id, relays: [], author: ZeroPK, kind: ZeroKind }
+}
+
+/// Build an EventPointer from an "e" tag (the tag name is not checked).
+pub fn event_pointer_from_tag(tag: Tag) -> EventPointer fails { std.Malformed } {
+    let id_s = match tag.items.get_view(1u64) {
+        .Some(v) => v.clone(),
+        .None => fail std.Malformed { at: 0 },
+    }
+    let pointer = EventPointer {
+        id: ID.from_hex(id_s)?,
+        relays: [],
+        author: ZeroPK,
+        kind: ZeroKind,
+    }
+    if tag.items.len() > 2u64 {
+        let relay = tag.items[2].clone()
+        if is_valid_relay_url(relay) {
+            pointer.relays = [relay]
+        }
+        if tag.items.len() > 3u64 {
+            let author = try { PubKey.from_hex(tag.items[3].clone())? } catch {
+                std.Malformed { .. } => ZeroPK
+            }
+            pointer.author = author
+        }
+    }
+    pointer
+}
+
+pub fn EventPointer.matches_event(p: EventPointer, evt: Event) -> bool {
+    evt.id == p.id
+}
+
+pub fn EventPointer.as_filter(p: EventPointer) -> Filter {
+    let f = Filter.new()
+    f.ids = .Some([p.id])
+    f
+}
+
+pub fn EventPointer.as_tag_reference(p: EventPointer) -> str { p.id.hex() }
+
+pub fn EventPointer.as_tag(p: EventPointer) -> Tag {
+    if p.relays.len() > 0u64 {
+        if p.author != ZeroPK {
+            Tag { items: ["e", p.id.hex(), p.relays[0].clone(), p.author.hex()] }
+        } else {
+            Tag { items: ["e", p.id.hex(), p.relays[0].clone()] }
+        }
+    } else {
+        Tag { items: ["e", p.id.hex()] }
+    }
+}
+
+/// A pointer to a nostr entity (addressable event).
+@derive(Eq, std.Hash)
+pub struct EntityPointer {
+    pub pubkey: PubKey,
+    pub kind: Kind,
+    pub identifier: str,
+    pub relays: Vec<str>,
+}
+
+/// Parse "<kind>:<pubkey>:<identifier>" (Go `ParseAddrString`).
+/// The kind parses as a signed decimal and wraps into uint16 like Go, but
+/// values above 65536 are rejected.
+pub fn parse_addr_string(addr: str) -> EntityPointer fails { std.Malformed } {
+    let b: [u8] = addr
+    let c1 = std.bytes.find_byte(b, 0u64, b.len(), 58u8)
+    if c1 >= b.len() { fail std.Malformed { at: 0 } }
+    let c2 = std.bytes.find_byte(b, c1 + 1u64, b.len(), 58u8)
+    if c2 >= b.len() { fail std.Malformed { at: 0 } }
+    let kind_s = addr[0..c1]
+    let kind_n = try { std.num.parse_i64(kind_s)? } catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0 },
+        std.Overflow { .. } => fail std.Malformed { at: 0 },
+    }
+    if kind_n > 65536i64 { fail std.Malformed { at: 0 } }
+    let pk = PubKey.from_hex(addr[c1 + 1u64..c2])?
+    EntityPointer {
+        pubkey: pk,
+        kind: Kind.wrap_i64(kind_n),
+        identifier: addr[c2 + 1u64..].clone(),
+        relays: [],
+    }
+}
+
+/// Build an EntityPointer from an "a" tag (the tag name is not checked).
+pub fn entity_pointer_from_tag(tag: Tag) -> EntityPointer fails { std.Malformed } {
+    if tag.items.len() < 2u64 { fail std.Malformed { at: 0 } }
+    let pointer = parse_addr_string(tag.items[1].clone())?
+    if tag.items.len() > 2u64 {
+        let relay = tag.items[2].clone()
+        if is_valid_relay_url(relay) {
+            pointer.relays = [relay]
+        }
+    }
+    pointer
+}
+
+pub fn EntityPointer.matches_event(p: EntityPointer, evt: Event) -> bool {
+    p.pubkey == evt.pubkey && p.kind == evt.kind && evt.tags.get_d() == p.identifier
+}
+
+pub fn EntityPointer.as_tag_reference(p: EntityPointer) -> str {
+    "${p.kind.v}:${p.pubkey.hex()}:${p.identifier}"
+}
+
+pub fn EntityPointer.as_filter(p: EntityPointer) -> Filter {
+    let f = Filter.new()
+    f.kinds = .Some([p.kind])
+    f.authors = .Some([p.pubkey])
+    if p.kind.is_addressable() {
+        let entries: Map<str, Vec<str>> = Map.new()
+        entries.insert("d", [p.identifier.clone()])
+        f.tags = .Some(TagMap { entries })
+    }
+    f
+}
+
+pub fn EntityPointer.as_tag(p: EntityPointer) -> Tag {
+    if p.relays.len() > 0u64 {
+        Tag { items: ["a", p.as_tag_reference(), p.relays[0].clone()] }
+    } else {
+        Tag { items: ["a", p.as_tag_reference()] }
+    }
+}

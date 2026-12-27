@@ -1,0 +1,360 @@
+// Relay message envelopes. Ported from ../nostr/envelopes.go.
+//
+// Go's interface+struct-per-label design becomes one enum here. Parsing
+// replicates the Go dispatch: the label is the first quoted string, and
+// each variant then reads its positional fields.
+namespace nostr
+
+/// Envelope parse failures (Go `UnknownLabel` / `InvalidJsonEnvelope` plus
+/// JSON syntax errors with their byte offset).
+@derive(Eq, Copy)
+pub enum ParseError {
+    UnknownLabel,
+    InvalidJsonEnvelope,
+    Malformed { at: u64 },
+}
+
+@derive(Eq)
+pub enum Envelope {
+    Event { subscription_id: Option<str>, event: Event },
+    Req { subscription_id: str, filters: Vec<Filter> },
+    Count { subscription_id: str, filter: Filter, count: Option<u32>, hyper_log_log: Option<Vec<u8>> },
+    Notice(str),
+    Eose { subscription_id: str, auth: bool, finish: bool, more: bool },
+    Close(str),
+    Closed { subscription_id: str, reason: str },
+    Ok { event_id: ID, ok: bool, reason: str },
+    AuthChallenge(str),
+    AuthEvent(Event),
+}
+
+pub fn Envelope.label(e: Envelope) -> str {
+    match e {
+        .Event { .. } => "EVENT",
+        .Req { .. } => "REQ",
+        .Count { .. } => "COUNT",
+        .Notice(_) => "NOTICE",
+        .Eose { .. } => "EOSE",
+        .Close(_) => "CLOSE",
+        .Closed { .. } => "CLOSED",
+        .Ok { .. } => "OK",
+        .AuthChallenge(_) => "AUTH",
+        .AuthEvent(_) => "AUTH",
+    }
+}
+
+/// Parse a relay message into an envelope (Go `ParseMessage`).
+pub fn parse_message(text: str) -> Envelope fails { ParseError } {
+    try { parse_message_inner(text)? } catch {
+        std.json.Bad { at, .. } => fail ParseError.Malformed { at },
+        std.Malformed { .. } => fail ParseError.InvalidJsonEnvelope,
+        _ => ?,
+    }
+}
+
+priv fn parse_message_inner(text: str) -> Envelope fails { std.json.Bad, std.Malformed, ParseError } {
+    let b: [u8] = text
+    let first_q = std.bytes.find_byte(b, 0u64, b.len(), 34u8)
+    if first_q >= b.len() { fail ParseError.InvalidJsonEnvelope }
+    let second_q = std.bytes.find_byte(b, first_q + 1u64, b.len(), 34u8)
+    if second_q >= b.len() { fail ParseError.InvalidJsonEnvelope }
+    let label = text[first_q + 1u64..second_q]
+    let p = std.json.Pull.new(text)
+    p.enter_array()?
+    let first = p.next_elem_kind()?
+    if first is .None { fail ParseError.InvalidJsonEnvelope }
+    p.read_str()?
+    match label {
+        "EVENT" => envelope_event(mut p)?,
+        "REQ" => envelope_req(mut p)?,
+        "COUNT" => envelope_count(mut p)?,
+        "NOTICE" => .Notice(pull_elem_str(mut p)?),
+        "EOSE" => envelope_eose(mut p)?,
+        "CLOSE" => {
+            let v = pull_elem_str(mut p)?
+            pull_expect_end(mut p)?
+            .Close(v)
+        }
+        "CLOSED" => {
+            let sub = pull_elem_str(mut p)?
+            let reason = pull_elem_str(mut p)?
+            pull_expect_end(mut p)?
+            .Closed { subscription_id: sub, reason }
+        }
+        "OK" => envelope_ok(mut p)?,
+        "AUTH" => envelope_auth(mut p)?,
+        _ => fail ParseError.UnknownLabel,
+    }
+}
+
+priv fn pull_elem_str(mut p: std.json.Pull) -> str fails { std.json.Bad, ParseError } {
+    let e = p.next_elem_kind()?
+    if e is .None { fail ParseError.InvalidJsonEnvelope }
+    if p.peek_kind()? is .Str {
+        p.read_str()?
+    } else {
+        p.skip_value()?
+        ""
+    }
+}
+
+priv fn pull_expect_end(mut p: std.json.Pull) -> () fails { std.json.Bad, ParseError } {
+    let e = p.next_elem_kind()?
+    if e is .Some(_) { fail ParseError.InvalidJsonEnvelope }
+    ()
+}
+
+priv fn pull_require_elem(mut p: std.json.Pull) -> () fails { std.json.Bad, ParseError } {
+    let e = p.next_elem_kind()?
+    if e is .None { fail ParseError.InvalidJsonEnvelope }
+    ()
+}
+
+priv fn envelope_event(mut p: std.json.Pull) -> Envelope fails { std.json.Bad, std.Malformed, ParseError } {
+    pull_require_elem(mut p)?
+    if p.peek_kind()? is .Str {
+        let sub = p.read_str()?
+        pull_require_elem(mut p)?
+        let evt = event_from_pull(mut p)?
+        pull_expect_end(mut p)?
+        .Event { subscription_id: .Some(sub), event: evt }
+    } else {
+        let evt = event_from_pull(mut p)?
+        pull_expect_end(mut p)?
+        .Event { subscription_id: .None, event: evt }
+    }
+}
+
+priv fn envelope_req(mut p: std.json.Pull) -> Envelope fails { std.json.Bad, std.Malformed, ParseError } {
+    let sub = pull_elem_str(mut p)?
+    let filters: Vec<Filter> = []
+    loop {
+        let e = p.next_elem_kind()?
+        if e is .Some(_) {
+            filters.push(filter_from_pull(mut p)?)
+        } else {
+            break
+        }
+    }
+    if filters.is_empty() { fail ParseError.InvalidJsonEnvelope }
+    .Req { subscription_id: sub, filters }
+}
+
+priv fn envelope_count(mut p: std.json.Pull) -> Envelope fails { std.json.Bad, std.Malformed, ParseError } {
+    let sub = pull_elem_str(mut p)?
+    pull_require_elem(mut p)?
+    let raw = p.read_raw()?
+    let cur = std.json.Cursor.new(raw)
+    let count_opt: Option<u64> = try { cur.opt_u64("count")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match count_opt {
+        .Some(n) => {
+            let hll_opt: Option<str> = try { cur.opt_str("hll")? } catch {
+                std.json.Bad { .. } => .None,
+            }
+            let hll: Option<Vec<u8>> = .None
+            if hll_opt is .Some(hll_s) {
+                if hll_s.len() == 512u64 {
+                    hll = .Some(hex_decode(hll_s)?)
+                }
+            }
+            pull_expect_end(mut p)?
+            .Count {
+                subscription_id: sub,
+                filter: Filter.new(),
+                count: .Some(n.to_u32()),
+                hyper_log_log: hll,
+            }
+        }
+        .None => {
+            let p2 = std.json.Pull.new(raw)
+            let f = filter_from_pull(mut p2)?
+            pull_expect_end(mut p)?
+            .Count {
+                subscription_id: sub,
+                filter: f,
+                count: .None,
+                hyper_log_log: .None,
+            }
+        }
+    }
+}
+
+priv fn envelope_eose(mut p: std.json.Pull) -> Envelope fails { std.json.Bad, ParseError } {
+    let sub = pull_elem_str(mut p)?
+    let auth = false
+    let finish = false
+    let more = false
+    let e = p.next_elem_kind()?
+    if e is .Some(_) {
+        if p.peek_kind()? is .Array {
+            p.enter_array()?
+            loop {
+                let he = p.next_elem_kind()?
+                if he is .Some(_) {
+                    if p.peek_kind()? is .Str {
+                        let hint = p.read_str()?
+                        match hint {
+                            "auth" => { auth = true },
+                            "finish" => { finish = true },
+                            "more" => { more = true },
+                            _ => {},
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                } else {
+                    break
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    .Eose { subscription_id: sub, auth, finish, more }
+}
+
+priv fn envelope_ok(mut p: std.json.Pull) -> Envelope fails { std.json.Bad, std.Malformed, ParseError } {
+    let id_s = pull_elem_str(mut p)?
+    let event_id = ID.from_hex(id_s)?
+    pull_require_elem(mut p)?
+    let ok = false
+    if p.peek_kind()? is .Bool {
+        ok = p.read_bool()?
+    } else {
+        p.skip_value()?
+    }
+    let reason = pull_elem_str(mut p)?
+    .Ok { event_id, ok, reason }
+}
+
+priv fn envelope_auth(mut p: std.json.Pull) -> Envelope fails { std.json.Bad, std.Malformed, ParseError } {
+    pull_require_elem(mut p)?
+    if p.peek_kind()? is .Object {
+        let evt = event_from_pull(mut p)?
+        .AuthEvent(evt)
+    } else if p.peek_kind()? is .Str {
+        .AuthChallenge(p.read_str()?)
+    } else {
+        p.skip_value()?
+        .AuthChallenge("")
+    }
+}
+
+/// The wire encoding of an envelope (Go `MarshalJSON` per variant).
+pub fn Envelope.to_json(e: Envelope) -> str fails { ParseError } {
+    let out = std.bytes.Bytes.new()
+    match e {
+        .Event { subscription_id, event } => {
+            out.push_str("[\"EVENT\",")
+            if subscription_id is .Some(sub) {
+                escape_json_marshal_string(mut out, sub)
+                out.push_byte(44u8)
+            }
+            out.push_str(event.to_json())
+            out.push_byte(93u8)
+        }
+        .Req { subscription_id, filters } => {
+            if filters.is_empty() { fail ParseError.InvalidJsonEnvelope }
+            out.push_str("[\"REQ\",")
+            escape_json_marshal_string(mut out, subscription_id)
+            out.push_byte(44u8)
+            let first = true
+            for f in filters {
+                if first { first = false } else { out.push_byte(44u8) }
+                out.push_str(f.to_json())
+            }
+            out.push_byte(93u8)
+        }
+        .Count { subscription_id, filter, count, hyper_log_log } => {
+            out.push_str("[\"COUNT\",")
+            escape_json_marshal_string(mut out, subscription_id)
+            out.push_byte(44u8)
+            match count {
+                .Some(n) => {
+                    out.push_str("{\"count\":")
+                    out.push_u64(n.to_u64())
+                    if hyper_log_log is .Some(hll) {
+                        out.push_str(",\"hll\":\"")
+                        out.push_str(hex_encode(hll))
+                        out.push_byte(34u8)
+                    }
+                    out.push_byte(125u8)
+                }
+                .None => {
+                    out.push_str(filter.to_json())
+                }
+            }
+            out.push_byte(93u8)
+        }
+        .Notice(s) => {
+            out.push_str("[\"NOTICE\",")
+            escape_json_marshal_string(mut out, s)
+            out.push_byte(93u8)
+        }
+        .Eose { subscription_id, auth, finish, more } => {
+            out.push_str("[\"EOSE\",")
+            escape_json_marshal_string(mut out, subscription_id)
+            if auth || more || finish {
+                out.push_str(",[")
+                // Mirrors the Go encoder exactly, including its hint
+                // emission quirks (see ../nostr/envelopes.go).
+                if auth {
+                    out.push_str("\"auth\"")
+                }
+                if finish {
+                    if auth {
+                        out.push_str(",\"finish\"")
+                    } else {
+                        out.push_str("\"finish\"")
+                    }
+                } else {
+                    if auth {
+                        out.push_str(",\"more\"")
+                    } else {
+                        out.push_str("\"more\"")
+                    }
+                }
+                out.push_byte(93u8)
+            }
+            out.push_byte(93u8)
+        }
+        .Close(s) => {
+            out.push_str("[\"CLOSE\",")
+            escape_json_marshal_string(mut out, s)
+            out.push_byte(93u8)
+        }
+        .Closed { subscription_id, reason } => {
+            out.push_str("[\"CLOSED\",")
+            escape_json_marshal_string(mut out, subscription_id)
+            out.push_byte(44u8)
+            escape_json_marshal_string(mut out, reason)
+            out.push_byte(93u8)
+        }
+        .Ok { event_id, ok, reason } => {
+            out.push_str("[\"OK\",\"")
+            out.push_str(event_id.hex())
+            out.push_str("\",")
+            if ok {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+            out.push_byte(44u8)
+            escape_json_marshal_string(mut out, reason)
+            out.push_byte(93u8)
+        }
+        .AuthChallenge(s) => {
+            out.push_str("[\"AUTH\",")
+            escape_json_marshal_string(mut out, s)
+            out.push_byte(93u8)
+        }
+        .AuthEvent(evt) => {
+            out.push_str("[\"AUTH\",")
+            out.push_str(evt.to_json())
+            out.push_byte(93u8)
+        }
+    }
+    bytes_to_owned_str(out)
+}

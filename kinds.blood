@@ -1,0 +1,306 @@
+// Kind values and classifications, ported from ../nostr/kinds.go.
+namespace nostr
+
+/// A nostr event kind number (Go `Kind`, a uint16).
+@derive(Copy, Eq, std.Ord, std.Hash)
+pub struct Kind { pub v: u16 }
+
+pub fn Kind.from_v(v: u16) -> Kind { Kind { v } }
+
+/// The numeric value, wrapping like Go's uint16 conversions.
+pub fn Kind.wrap_i64(n: i64) -> Kind { Kind { v: n.to_u16() } }
+
+pub const ZeroKind: Kind = Kind { v: 0u16 }
+
+pub const KindProfileMetadata: Kind = Kind { v: 0u16 }
+pub const KindTextNote: Kind = Kind { v: 1u16 }
+pub const KindRecommendServer: Kind = Kind { v: 2u16 }
+pub const KindFollowList: Kind = Kind { v: 3u16 }
+pub const KindEncryptedDirectMessage: Kind = Kind { v: 4u16 }
+pub const KindDeletion: Kind = Kind { v: 5u16 }
+pub const KindRepost: Kind = Kind { v: 6u16 }
+pub const KindReaction: Kind = Kind { v: 7u16 }
+pub const KindBadgeAward: Kind = Kind { v: 8u16 }
+pub const KindSimpleGroupChatMessage: Kind = Kind { v: 9u16 }
+pub const KindSimpleGroupThreadedReply: Kind = Kind { v: 10u16 }
+pub const KindSimpleGroupThread: Kind = Kind { v: 11u16 }
+pub const KindSimpleGroupReply: Kind = Kind { v: 12u16 }
+pub const KindSeal: Kind = Kind { v: 13u16 }
+pub const KindDirectMessage: Kind = Kind { v: 14u16 }
+pub const KindGenericRepost: Kind = Kind { v: 16u16 }
+pub const KindReactionToWebsite: Kind = Kind { v: 17u16 }
+pub const KindChannelCreation: Kind = Kind { v: 40u16 }
+pub const KindChannelMetadata: Kind = Kind { v: 41u16 }
+pub const KindChannelMessage: Kind = Kind { v: 42u16 }
+pub const KindChannelHideMessage: Kind = Kind { v: 43u16 }
+pub const KindChannelMuteUser: Kind = Kind { v: 44u16 }
+pub const KindChess: Kind = Kind { v: 64u16 }
+pub const KindMergeRequests: Kind = Kind { v: 818u16 }
+pub const KindComment: Kind = Kind { v: 1111u16 }
+pub const KindBid: Kind = Kind { v: 1021u16 }
+pub const KindBidConfirmation: Kind = Kind { v: 1022u16 }
+pub const KindOpenTimestamps: Kind = Kind { v: 1040u16 }
+pub const KindGiftWrap: Kind = Kind { v: 1059u16 }
+pub const KindFileMetadata: Kind = Kind { v: 1063u16 }
+pub const KindLiveChatMessage: Kind = Kind { v: 1311u16 }
+pub const KindPatch: Kind = Kind { v: 1617u16 }
+pub const KindIssue: Kind = Kind { v: 1621u16 }
+pub const KindReply: Kind = Kind { v: 1622u16 }
+pub const KindStatusOpen: Kind = Kind { v: 1630u16 }
+pub const KindStatusApplied: Kind = Kind { v: 1631u16 }
+pub const KindStatusClosed: Kind = Kind { v: 1632u16 }
+pub const KindStatusDraft: Kind = Kind { v: 1633u16 }
+pub const KindProblemTracker: Kind = Kind { v: 1971u16 }
+pub const KindReporting: Kind = Kind { v: 1984u16 }
+pub const KindLabel: Kind = Kind { v: 1985u16 }
+pub const KindRelayReviews: Kind = Kind { v: 1986u16 }
+pub const KindAIEmbeddings: Kind = Kind { v: 1987u16 }
+pub const KindTorrent: Kind = Kind { v: 2003u16 }
+pub const KindTorrentComment: Kind = Kind { v: 2004u16 }
+pub const KindCoinjoinPool: Kind = Kind { v: 2022u16 }
+pub const KindCommunityPostApproval: Kind = Kind { v: 4550u16 }
+pub const KindJobFeedback: Kind = Kind { v: 7000u16 }
+pub const KindSimpleGroupPutUser: Kind = Kind { v: 9000u16 }
+pub const KindSimpleGroupRemoveUser: Kind = Kind { v: 9001u16 }
+pub const KindSimpleGroupEditMetadata: Kind = Kind { v: 9002u16 }
+pub const KindSimpleGroupDeleteEvent: Kind = Kind { v: 9005u16 }
+pub const KindSimpleGroupCreateGroup: Kind = Kind { v: 9007u16 }
+pub const KindSimpleGroupDeleteGroup: Kind = Kind { v: 9008u16 }
+pub const KindSimpleGroupCreateInvite: Kind = Kind { v: 9009u16 }
+pub const KindSimpleGroupJoinRequest: Kind = Kind { v: 9021u16 }
+pub const KindSimpleGroupLeaveRequest: Kind = Kind { v: 9022u16 }
+pub const KindZapGoal: Kind = Kind { v: 9041u16 }
+pub const KindNutZap: Kind = Kind { v: 9321u16 }
+pub const KindTidalLogin: Kind = Kind { v: 9467u16 }
+pub const KindZapRequest: Kind = Kind { v: 9734u16 }
+pub const KindZap: Kind = Kind { v: 9735u16 }
+pub const KindHighlights: Kind = Kind { v: 9802u16 }
+pub const KindMuteList: Kind = Kind { v: 10000u16 }
+pub const KindPinList: Kind = Kind { v: 10001u16 }
+pub const KindRelayListMetadata: Kind = Kind { v: 10002u16 }
+pub const KindBookmarkList: Kind = Kind { v: 10003u16 }
+pub const KindCommunityList: Kind = Kind { v: 10004u16 }
+pub const KindPublicChatList: Kind = Kind { v: 10005u16 }
+pub const KindBlockedRelayList: Kind = Kind { v: 10006u16 }
+pub const KindSearchRelayList: Kind = Kind { v: 10007u16 }
+pub const KindSimpleGroupList: Kind = Kind { v: 10009u16 }
+pub const KindInterestList: Kind = Kind { v: 10015u16 }
+pub const KindNutZapInfo: Kind = Kind { v: 10019u16 }
+pub const KindEmojiList: Kind = Kind { v: 10030u16 }
+pub const KindDMRelayList: Kind = Kind { v: 10050u16 }
+pub const KindUserServerList: Kind = Kind { v: 10063u16 }
+pub const KindFileStorageServerList: Kind = Kind { v: 10096u16 }
+pub const KindGoodWikiAuthorList: Kind = Kind { v: 10101u16 }
+pub const KindGoodWikiRelayList: Kind = Kind { v: 10102u16 }
+pub const KindNWCWalletInfo: Kind = Kind { v: 13194u16 }
+pub const KindLightningPubRPC: Kind = Kind { v: 21000u16 }
+pub const KindClientAuthentication: Kind = Kind { v: 22242u16 }
+pub const KindNWCWalletRequest: Kind = Kind { v: 23194u16 }
+pub const KindNWCWalletResponse: Kind = Kind { v: 23195u16 }
+pub const KindNostrConnect: Kind = Kind { v: 24133u16 }
+pub const KindBlobs: Kind = Kind { v: 24242u16 }
+pub const KindHTTPAuth: Kind = Kind { v: 27235u16 }
+pub const KindCategorizedPeopleList: Kind = Kind { v: 30000u16 }
+pub const KindCategorizedBookmarksList: Kind = Kind { v: 30001u16 }
+pub const KindRelaySets: Kind = Kind { v: 30002u16 }
+pub const KindBookmarkSets: Kind = Kind { v: 30003u16 }
+pub const KindCuratedSets: Kind = Kind { v: 30004u16 }
+pub const KindCuratedVideoSets: Kind = Kind { v: 30005u16 }
+pub const KindMuteSets: Kind = Kind { v: 30007u16 }
+pub const KindProfileBadges: Kind = Kind { v: 30008u16 }
+pub const KindBadgeDefinition: Kind = Kind { v: 30009u16 }
+pub const KindInterestSets: Kind = Kind { v: 30015u16 }
+pub const KindStallDefinition: Kind = Kind { v: 30017u16 }
+pub const KindProductDefinition: Kind = Kind { v: 30018u16 }
+pub const KindMarketplaceUI: Kind = Kind { v: 30019u16 }
+pub const KindProductSoldAsAuction: Kind = Kind { v: 30020u16 }
+pub const KindArticle: Kind = Kind { v: 30023u16 }
+pub const KindDraftArticle: Kind = Kind { v: 30024u16 }
+pub const KindEmojiSets: Kind = Kind { v: 30030u16 }
+pub const KindModularArticleHeader: Kind = Kind { v: 30040u16 }
+pub const KindModularArticleContent: Kind = Kind { v: 30041u16 }
+pub const KindReleaseArtifactSets: Kind = Kind { v: 30063u16 }
+pub const KindApplicationSpecificData: Kind = Kind { v: 30078u16 }
+pub const KindLiveEvent: Kind = Kind { v: 30311u16 }
+pub const KindUserStatuses: Kind = Kind { v: 30315u16 }
+pub const KindClassifiedListing: Kind = Kind { v: 30402u16 }
+pub const KindDraftClassifiedListing: Kind = Kind { v: 30403u16 }
+pub const KindRepositoryAnnouncement: Kind = Kind { v: 30617u16 }
+pub const KindRepositoryState: Kind = Kind { v: 30618u16 }
+pub const KindSimpleGroupMetadata: Kind = Kind { v: 39000u16 }
+pub const KindSimpleGroupAdmins: Kind = Kind { v: 39001u16 }
+pub const KindSimpleGroupMembers: Kind = Kind { v: 39002u16 }
+pub const KindSimpleGroupRoles: Kind = Kind { v: 39003u16 }
+pub const KindSimpleGroupLiveKitParticipants: Kind = Kind { v: 39004u16 }
+pub const KindWikiArticle: Kind = Kind { v: 30818u16 }
+pub const KindRedirects: Kind = Kind { v: 30819u16 }
+pub const KindFeed: Kind = Kind { v: 31890u16 }
+pub const KindDateCalendarEvent: Kind = Kind { v: 31922u16 }
+pub const KindTimeCalendarEvent: Kind = Kind { v: 31923u16 }
+pub const KindCalendar: Kind = Kind { v: 31924u16 }
+pub const KindCalendarEventRSVP: Kind = Kind { v: 31925u16 }
+pub const KindHandlerRecommendation: Kind = Kind { v: 31989u16 }
+pub const KindHandlerInformation: Kind = Kind { v: 31990u16 }
+pub const KindVideoEvent: Kind = Kind { v: 34235u16 }
+pub const KindShortVideoEvent: Kind = Kind { v: 34236u16 }
+pub const KindVideoViewEvent: Kind = Kind { v: 34237u16 }
+pub const KindCommunityDefinition: Kind = Kind { v: 34550u16 }
+
+pub fn Kind.name(k: Kind) -> str {
+    match k.v {
+        0u16 => "ProfileMetadata",
+        1u16 => "TextNote",
+        2u16 => "RecommendServer",
+        3u16 => "FollowList",
+        4u16 => "EncryptedDirectMessage",
+        5u16 => "Deletion",
+        6u16 => "Repost",
+        7u16 => "Reaction",
+        8u16 => "BadgeAward",
+        9u16 => "SimpleGroupChatMessage",
+        10u16 => "SimpleGroupThreadedReply",
+        11u16 => "SimpleGroupThread",
+        12u16 => "SimpleGroupReply",
+        13u16 => "Seal",
+        14u16 => "DirectMessage",
+        16u16 => "GenericRepost",
+        17u16 => "ReactionToWebsite",
+        40u16 => "ChannelCreation",
+        41u16 => "ChannelMetadata",
+        42u16 => "ChannelMessage",
+        43u16 => "ChannelHideMessage",
+        44u16 => "ChannelMuteUser",
+        64u16 => "Chess",
+        818u16 => "MergeRequests",
+        1111u16 => "Comment",
+        1021u16 => "Bid",
+        1022u16 => "BidConfirmation",
+        1040u16 => "OpenTimestamps",
+        1059u16 => "GiftWrap",
+        1063u16 => "FileMetadata",
+        1311u16 => "LiveChatMessage",
+        1617u16 => "Patch",
+        1621u16 => "Issue",
+        1622u16 => "Reply",
+        1630u16 => "StatusOpen",
+        1631u16 => "StatusApplied",
+        1632u16 => "StatusClosed",
+        1633u16 => "StatusDraft",
+        1971u16 => "ProblemTracker",
+        1984u16 => "Reporting",
+        1985u16 => "Label",
+        1986u16 => "RelayReviews",
+        1987u16 => "AIEmbeddings",
+        2003u16 => "Torrent",
+        2004u16 => "TorrentComment",
+        2022u16 => "CoinjoinPool",
+        4550u16 => "CommunityPostApproval",
+        7000u16 => "JobFeedback",
+        9000u16 => "SimpleGroupPutUser",
+        9001u16 => "SimpleGroupRemoveUser",
+        9002u16 => "SimpleGroupEditMetadata",
+        9005u16 => "SimpleGroupDeleteEvent",
+        9007u16 => "SimpleGroupCreateGroup",
+        9008u16 => "SimpleGroupDeleteGroup",
+        9009u16 => "SimpleGroupCreateInvite",
+        9021u16 => "SimpleGroupJoinRequest",
+        9022u16 => "SimpleGroupLeaveRequest",
+        9041u16 => "ZapGoal",
+        9321u16 => "NutZap",
+        9467u16 => "TidalLogin",
+        9734u16 => "ZapRequest",
+        9735u16 => "Zap",
+        9802u16 => "Highlights",
+        10000u16 => "MuteList",
+        10001u16 => "PinList",
+        10002u16 => "RelayListMetadata",
+        10003u16 => "BookmarkList",
+        10004u16 => "CommunityList",
+        10005u16 => "PublicChatList",
+        10006u16 => "BlockedRelayList",
+        10007u16 => "SearchRelayList",
+        10009u16 => "SimpleGroupList",
+        10015u16 => "InterestList",
+        10019u16 => "NutZapInfo",
+        10030u16 => "EmojiList",
+        10050u16 => "DMRelayList",
+        10063u16 => "UserServerList",
+        10096u16 => "FileStorageServerList",
+        10101u16 => "GoodWikiAuthorList",
+        10102u16 => "GoodWikiRelayList",
+        13194u16 => "NWCWalletInfo",
+        21000u16 => "LightningPubRPC",
+        22242u16 => "ClientAuthentication",
+        23194u16 => "NWCWalletRequest",
+        23195u16 => "NWCWalletResponse",
+        24133u16 => "NostrConnect",
+        24242u16 => "Blobs",
+        27235u16 => "HTTPAuth",
+        30000u16 => "CategorizedPeopleList",
+        30001u16 => "CategorizedBookmarksList",
+        30002u16 => "RelaySets",
+        30003u16 => "BookmarkSets",
+        30004u16 => "CuratedSets",
+        30005u16 => "CuratedVideoSets",
+        30007u16 => "MuteSets",
+        30008u16 => "ProfileBadges",
+        30009u16 => "BadgeDefinition",
+        30015u16 => "InterestSets",
+        30017u16 => "StallDefinition",
+        30018u16 => "ProductDefinition",
+        30019u16 => "MarketplaceUI",
+        30020u16 => "ProductSoldAsAuction",
+        30023u16 => "Article",
+        30024u16 => "DraftArticle",
+        30030u16 => "EmojiSets",
+        30040u16 => "ModularArticleHeader",
+        30041u16 => "ModularArticleContent",
+        30063u16 => "ReleaseArtifactSets",
+        30078u16 => "ApplicationSpecificData",
+        30311u16 => "LiveEvent",
+        30315u16 => "UserStatuses",
+        30402u16 => "ClassifiedListing",
+        30403u16 => "DraftClassifiedListing",
+        30617u16 => "RepositoryAnnouncement",
+        30618u16 => "RepositoryState",
+        39000u16 => "SimpleGroupMetadata",
+        39001u16 => "SimpleGroupAdmins",
+        39002u16 => "SimpleGroupMembers",
+        39003u16 => "SimpleGroupRoles",
+        39004u16 => "SimpleGroupLiveKitParticipants",
+        30818u16 => "WikiArticle",
+        30819u16 => "Redirects",
+        31890u16 => "Feed",
+        31922u16 => "DateCalendarEvent",
+        31923u16 => "TimeCalendarEvent",
+        31924u16 => "Calendar",
+        31925u16 => "CalendarEventRSVP",
+        31989u16 => "HandlerRecommendation",
+        31990u16 => "HandlerInformation",
+        34235u16 => "VideoEvent",
+        34236u16 => "ShortVideoEvent",
+        34237u16 => "VideoViewEvent",
+        34550u16 => "CommunityDefinition",
+        _ => "unknown",
+    }
+}
+
+/// Go `Kind.String()`: "kind::<Name><<num>>".
+pub fn Kind.string(k: Kind) -> str {
+    let s = "kind::"
+    s.push(k.name())
+    s.push("<")
+    s.push_u64(k.v.to_u64())
+    s.push(">")
+    s
+}
+
+pub fn Kind.is_regular(k: Kind) -> bool { k.v < 10000u16 && k.v != 0u16 && k.v != 3u16 }
+
+pub fn Kind.is_replaceable(k: Kind) -> bool {
+    k.v == 0u16 || k.v == 3u16 || (k.v >= 10000u16 && k.v < 20000u16)
+}
+
+pub fn Kind.is_ephemeral(k: Kind) -> bool { k.v >= 20000u16 && k.v < 30000u16 }
+
+pub fn Kind.is_addressable(k: Kind) -> bool { k.v >= 30000u16 && k.v < 40000u16 }

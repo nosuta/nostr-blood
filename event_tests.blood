@@ -1,0 +1,139 @@
+// Ported from ../nostr/event_test.go. The Sign/Generate parts of
+// TestIDCheck wait for Phase 2 (keys); ID assignment is exercised directly.
+namespace nostr
+
+test "event parsing and verifying" {
+    provide { Shim } {
+        let raw1 = r#"{"kind":1,"id":"dc90c95f09947507c1044e8f48bcf6350aa6bff1507dd4acfc755b9239b5c962","pubkey":"3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d","created_at":1644271588,"tags":[],"content":"now that https://blueskyweb.org/blog/2-7-2022-overview was announced we can stop working on nostr?","sig":"230e9d8f0ddaf7eb70b5f7741ccfa37e87a455c9a469282e3464e2052d3192cd63a167e196e381ef9d7e69e9ea43af2443b839974dc85d8aaab9efe1d9296524"}"#
+        let raw2 = r#"{"kind":3,"id":"9e662bdd7d8abc40b5b15ee1ff5e9320efc87e9274d8d440c58e6eed2dddfbe2","pubkey":"373ebe3d45ec91977296a178d9f19f326c70631d2a1b0bbba5c5ecc2eb53b9e7","created_at":1644844224,"tags":[["p","3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"],["p","75fc5ac2487363293bd27fb0d14fb966477d0f1dbc6361d37806a6a740eda91e"],["p","46d0dfd3a724a302ca9175163bdf788f3606b3fd1bb12d5fe055d1e418cb60ea"]],"content":"{\"wss://nostr-pub.wellorder.net\":{\"read\":true,\"write\":true},\"wss://nostr.bitcoiner.social\":{\"read\":false,\"write\":true},\"wss://expensive-relay.fiatjaf.com\":{\"read\":true,\"write\":true},\"wss://relayer.fiatjaf.com\":{\"read\":true,\"write\":true},\"wss://relay.bitid.nz\":{\"read\":true,\"write\":true},\"wss://nostr.rocks\":{\"read\":true,\"write\":true}}","sig":"811355d3484d375df47581cb5d66bed05002c2978894098304f20b595e571b7e01b2efd906c5650080ffe49cf1c62b36715698e9d88b9e8be43029a2f3fa66be"}"#
+        for raw in [raw1, raw2] {
+            let ev = Event.from_json(raw)?
+            assert ev.id == ev.get_id()
+            assert ev.verify_signature()
+            assert ev.to_json() == raw
+            assert ev.check_id()
+        }
+    }
+}
+
+test "verify id and signature" {
+    provide { Shim } {
+        let raw = r#"{"kind":1,"id":"dc90c95f09947507c1044e8f48bcf6350aa6bff1507dd4acfc755b9239b5c962","pubkey":"3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d","created_at":1644271588,"tags":[],"content":"now that https://blueskyweb.org/blog/2-7-2022-overview was announced we can stop working on nostr?","sig":"230e9d8f0ddaf7eb70b5f7741ccfa37e87a455c9a469282e3464e2052d3192cd63a167e196e381ef9d7e69e9ea43af2443b839974dc85d8aaab9efe1d9296524"}"#
+        let ev = Event.from_json(raw)?
+        assert ev.verify_id_and_signature()
+        assert ev.check_id()
+        assert ev.verify_signature()
+        let tampered = ev.clone()
+        tampered.content = "${ev.content}!"
+        assert !tampered.verify_id_and_signature()
+        assert !tampered.check_id()
+        assert !tampered.verify_signature()
+        let wrong = ev.clone()
+        let bytes: [u8; 32] = wrong.id.bytes
+        bytes[0u64] = bytes[0u64] ^ 0xffu8
+        wrong.id = ID { bytes }
+        assert !wrong.verify_id_and_signature()
+        assert !wrong.check_id()
+    }
+}
+
+test "event serialization round trip" {
+    let evt = Event {
+        id: ID.must_from_hex("92570b321da503eac8014b23447301eb3d0bbdfbace0d11a4e4072e72bb7205d"),
+        pubkey: PubKey.must_from_hex("e9142f724955c5854de36324dab0434f97b15ec6b33464d56ebe491e3f559d1b"),
+        kind: KindEncryptedDirectMessage,
+        created_at: Timestamp { secs: 1671028682i64 },
+        tags: Tags { items: [Tag { items: ["p", "f8340b2bde651576b75af61aa26c80e13c65029f00f7f64004eece679bf7059f"] }] },
+        content: "you say yes, I say no",
+        sig: Sig.must_from_hex("ed08d2dd5b0f7b6a3cdc74643d4adee3158ddede9cc848e8cd97630c097001acc2d052d2d3ec2b7ac4708b2314b797106d1b3c107322e61b5e5cc2116e099b79"),
+    }
+    let b = evt.to_json()
+    let re = Event.from_json(b)?
+    assert re.id == evt.id
+    assert re.pubkey == evt.pubkey
+    assert re.content == evt.content
+    assert re.created_at == evt.created_at
+    assert re.sig == evt.sig
+    assert re.kind == evt.kind
+    assert re.tags.items.len() == evt.tags.items.len()
+    for i in 0..evt.tags.items.len() {
+        assert re.tags.items[i].items.len() == evt.tags.items[i].items.len()
+        for j in 0..evt.tags.items[i].items.len() {
+            assert re.tags.items[i].items[j] == evt.tags.items[i].items[j]
+        }
+    }
+}
+
+test "id check" {
+    for i in 0..1000u64 {
+        let evt = Event {
+            id: ZeroID,
+            pubkey: ZeroPK,
+            created_at: Timestamp { secs: i.to_i64() },
+            kind: Kind { v: 1u16 },
+            tags: Tags { items: [] },
+            content: "hello ${i}",
+            sig: ZeroSig,
+        }
+        assert !evt.check_id()
+        evt.id = evt.get_id()
+        assert evt.check_id()
+        evt.content = "${evt.content}!"
+        assert !evt.check_id()
+    }
+}
+
+test "serialize escaping is byte exact" {
+    // Control chars, quote, backslash and multi-byte UTF-8 follow the Go
+    // escapeString spellings exactly.
+    let tag_b = std.bytes.Bytes.new()
+    tag_b.push_bytes([97u8, 34u8, 98u8, 92u8, 99u8, 10u8, 100u8, 13u8, 9u8, 101u8, 1u8, 102u8, 15u8, 103u8])
+    let content_b = std.bytes.Bytes.new()
+    content_b.push_bytes([120u8, 1u8, 121u8, 31u8, 122u8, 34u8, 119u8, 92u8])
+    content_b.push_str("日本")
+    let evt = Event {
+        id: ZeroID,
+        pubkey: PubKey.must_from_hex("e9142f724955c5854de36324dab0434f97b15ec6b33464d56ebe491e3f559d1b"),
+        kind: KindTextNote,
+        created_at: Timestamp { secs: 1i64 },
+        tags: Tags { items: [Tag { items: ["t", tag_b.to_str()?] }] },
+        content: content_b.to_str()?,
+        sig: ZeroSig,
+    }
+    let s = evt.serialize()
+    let text = std.text.from_utf8(s)?
+    assert text == "[0,\"e9142f724955c5854de36324dab0434f97b15ec6b33464d56ebe491e3f559d1b\",1,1,[[\"t\",\"a\\\"b\\\\c\\nd\\r\\te\\u0001f\\u000fg\"]],\"x\\u0001y\\u001fz\\\"w\\\\日本\"]"
+    assert evt.get_id() == ID { bytes: std.crypto.sha256(s) }
+    // And the escaped form decodes back to the same event.
+    let re = Event.from_json(evt.to_json())?
+    assert re.content == evt.content
+    assert re.tags.items[0].items[1] == evt.tags.items[0].items[1]
+}
+
+test "go cross-check serialize and json bytes" {
+    // Expected values measured from the Go implementation (../nostr)
+    // for this same event: Serialize, GetID and easyjson marshaling.
+    let tag_b = std.bytes.Bytes.new()
+    tag_b.push_bytes([97u8, 34u8, 98u8, 92u8, 99u8, 10u8, 100u8, 13u8, 9u8, 101u8, 1u8, 102u8, 15u8, 103u8])
+    let content_b = std.bytes.Bytes.new()
+    content_b.push_bytes([120u8, 1u8, 121u8, 31u8, 122u8, 34u8, 119u8, 92u8])
+    content_b.push_str("日本")
+    content_b.push_bytes([13u8, 11u8, 8u8, 12u8])
+    let evt = Event {
+        id: ZeroID,
+        pubkey: PubKey.must_from_hex("e9142f724955c5854de36324dab0434f97b15ec6b33464d56ebe491e3f559d1b"),
+        kind: KindTextNote,
+        created_at: Timestamp { secs: 1i64 },
+        tags: Tags { items: [Tag { items: ["t", tag_b.to_str()?] }] },
+        content: content_b.to_str()?,
+        sig: ZeroSig,
+    }
+    let text = std.text.from_utf8(evt.serialize())?
+    assert text == r#"[0,"e9142f724955c5854de36324dab0434f97b15ec6b33464d56ebe491e3f559d1b",1,1,[["t","a\"b\\c\nd\r\te\u0001f\u000fg"]],"x\u0001y\u001fz\"w\\日本\r\u000b\b\f"]"#
+    assert evt.get_id().hex() == "5ee7bfe3779be54416e84a855007b863ab74d483265a0608b56e88c95fd4fec1"
+    assert evt.to_json() == r#"{"kind":1,"pubkey":"e9142f724955c5854de36324dab0434f97b15ec6b33464d56ebe491e3f559d1b","created_at":1,"tags":[["t","a\"b\\c\nd\r\te\u0001f\u000fg"]],"content":"x\u0001y\u001fz\"w\\日本\r\u000b\u0008\u000c"}"#
+    let empty = Event.new()
+    assert std.text.from_utf8(empty.serialize())? == r#"[0,"0000000000000000000000000000000000000000000000000000000000000000",0,0,[],""]"#
+    assert empty.get_id().hex() == "d23368f79cfcdd3ade5259fed1b761a9810fbbf55bc4a2d3dbbecd1d19a86b81"
+    assert empty.to_json() == r#"{"kind":0,"created_at":0,"tags":[],"content":""}"#
+}

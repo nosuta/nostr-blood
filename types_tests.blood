@@ -1,0 +1,71 @@
+// Ported from ../nostr/types_test.go, adapted to the direct hex API (the
+// Go test exercises encoding/json marshalers for bare ID/PubKey values;
+// here the same round trips and rejections go through from_hex/hex).
+namespace nostr
+
+test "id hex round trip" {
+    let hex = "6348118f31cc19fe6b699fa2db5edff315429f7ebb6cc16d3627fdbc4dcae904"
+    let id = ID.must_from_hex(hex)
+    assert id.hex() == hex
+    assert ID.from_hex(hex)? == id
+    let bad_len: bool = try { ID.from_hex("not64chars")?; false } catch { std.Malformed { .. } => true }
+    assert bad_len
+    let bad_hex: bool = try { ID.from_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")?; false } catch { std.Malformed { .. } => true }
+    assert bad_hex
+    assert ZeroID == ID { bytes: [0u8; 32] }
+    assert id.string() == "id::${hex}"
+}
+
+test "pubkey hex round trip" {
+    let hex = "6348118f31cc19fe6b699fa2db5edff315429f7ebb6cc16d3627fdbc4dcae904"
+    let pk = PubKey.must_from_hex(hex)
+    assert pk.hex() == hex
+    assert PubKey.from_hex(hex)? == pk
+    let bad_len: bool = try { PubKey.from_hex("not64chars")?; false } catch { std.Malformed { .. } => true }
+    assert bad_len
+    let bad_hex: bool = try { PubKey.from_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")?; false } catch { std.Malformed { .. } => true }
+    assert bad_hex
+    assert ZeroPK == PubKey { bytes: [0u8; 32] }
+    assert pk.string() == "pk::${hex}"
+}
+
+test "is valid 32byte hex" {
+    assert is_valid_32byte_hex("407ec11ef384327fb3e69d45fe24804e87f6b4bbc889e839fe67e2b01607fd08")
+    assert !is_valid_32byte_hex("407ec11ef384327Fb3e69d45fe24804e87f6b4bbc889e839fe67e2b01607fd08")
+    assert !is_valid_32byte_hex("07ec11ef")
+    assert !is_valid_32byte_hex("KJBADFLKJBASD")
+}
+
+test "timestamp now and formatting" {
+    provide { std.sys.Clock.Fixed } {
+        assert Timestamp.now().secs == 0i64
+    }
+    let t = Timestamp { secs: 1644254609i64 }
+    assert std.time.format_civil(std.time.utc(t.to_std_time()), "%Y-%m-%d") == "2022-02-07"
+    assert Timestamp.from_secs(42i64).secs == 42i64
+}
+
+test "kind names and classes" {
+    assert KindTextNote.name() == "TextNote"
+    assert KindProfileMetadata.name() == "ProfileMetadata"
+    assert Kind { v: 9999u16 }.name() == "unknown"
+    assert KindTextNote.string() == "kind::TextNote<1>"
+    assert Kind { v: 30023u16 }.string() == "kind::Article<30023>"
+    assert KindTextNote.is_regular()
+    assert !KindProfileMetadata.is_regular()
+    assert !KindFollowList.is_regular()
+    assert !Kind { v: 10000u16 }.is_regular()
+    assert KindProfileMetadata.is_replaceable()
+    assert KindFollowList.is_replaceable()
+    assert Kind { v: 10000u16 }.is_replaceable()
+    assert Kind { v: 19999u16 }.is_replaceable()
+    assert !Kind { v: 20000u16 }.is_replaceable()
+    assert Kind { v: 20000u16 }.is_ephemeral()
+    assert Kind { v: 29999u16 }.is_ephemeral()
+    assert !Kind { v: 30000u16 }.is_ephemeral()
+    assert KindArticle.is_addressable()
+    assert Kind { v: 39999u16 }.is_addressable()
+    assert !Kind { v: 40000u16 }.is_addressable()
+    assert Kind.wrap_i64(-1i64).v == 65535u16
+    assert Kind.wrap_i64(65537i64).v == 1u16
+}

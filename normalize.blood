@@ -1,0 +1,169 @@
+// URL and OK-message normalization. Ported from ../nostr/normalize.go
+// (NormalizeURL and NormalizeOKMessage; NormalizeHTTPURL is deferred to the
+// Phase 5 nip05 work that consumes it) and IsValidRelayURL from utils.go.
+namespace nostr
+
+/// Normalize a relay URL, defaulting the scheme to wss (ws for localhost)
+/// and mapping http/https to ws/wss. Returns "" for unparseable input.
+pub fn normalize_url(input: str) -> str {
+    if input == "" { return "" }
+    let s = input.trim()
+    if s == "" { return "" }
+    let b: [u8] = s
+    for c in b {
+        if c <= 0x20u8 || c == 0x7fu8 { return "" }
+    }
+    // Drop any fragment, then split off the query.
+    let hash_at = std.bytes.find_byte(b, 0u64, b.len(), 35u8)
+    let body = s[0..hash_at]
+    let bb: [u8] = body
+    let q_at = std.bytes.find_byte(bb, 0u64, bb.len(), 63u8)
+    let head = body[0..q_at]
+    let query = ""
+    if q_at < bb.len() {
+        query = body[q_at + 1u64..]
+    }
+    let hb: [u8] = head
+    let colon = std.bytes.find_byte(hb, 0u64, hb.len(), 58u8)
+    let slash = std.bytes.find_byte(hb, 0u64, hb.len(), 47u8)
+    if colon == 0u64 { return "" }
+    let proto = ""
+    let rest = head
+    if colon + 2u64 < hb.len() && hb[colon + 1u64] == 47u8 && hb[colon + 2u64] == 47u8 {
+        proto = lower_ascii(head[0..colon])
+        rest = head[colon + 3u64..]
+    } else if colon < hb.len() && (slash >= hb.len() || colon < slash) {
+        let cand = head[0..colon]
+        if is_scheme_token(cand) {
+            let after = head[colon + 1u64..]
+            let ab: [u8] = after
+            let host_end = std.bytes.find_byte(ab, 0u64, ab.len(), 47u8)
+            let hostpart_has_colon = std.bytes.find_byte(ab, 0u64, host_end, 58u8) < host_end
+            // The Go "fabulous case": localhost:4036 parses with "localhost"
+            // as the protocol and "4036" as the host; shift them back.
+            if cand.len() > 5u64 && !hostpart_has_colon {
+                rest = "${cand}:${after}"
+            } else {
+                proto = lower_ascii(cand)
+                rest = after
+            }
+        }
+    }
+    let rb: [u8] = rest
+    let path_at = std.bytes.find_byte(rb, 0u64, rb.len(), 47u8)
+    let hostport = rest[0..path_at]
+    let path = ""
+    if path_at < rb.len() {
+        path = rest[path_at..]
+    }
+    let host = ""
+    let port: view str = ""
+    let hpb: [u8] = hostport
+    if hpb.len() > 0u64 && hpb[0u64] == 91u8 {
+        let close = std.bytes.find_byte(hpb, 0u64, hpb.len(), 93u8)
+        if close < hpb.len() {
+            host = lower_ascii(hostport[0..close + 1u64])
+            if close + 1u64 < hpb.len() && hpb[close + 1u64] == 58u8 {
+                port = hostport[close + 2u64..]
+            }
+        }
+    } else {
+        let c_at = std.bytes.find_byte(hpb, 0u64, hpb.len(), 58u8)
+        if c_at < hpb.len() {
+            host = lower_ascii(hostport[0..c_at])
+            port = hostport[c_at + 1u64..]
+        } else {
+            host = lower_ascii(hostport)
+        }
+    }
+    let host = lower_ascii(host)
+    if host == "" { return "" }
+    if proto == "" {
+        if host == "localhost" || host == "127.0.0.1" {
+            proto = "ws"
+        } else {
+            proto = "wss"
+        }
+    } else if proto == "https" {
+        proto = "wss"
+    } else if proto == "http" {
+        proto = "ws"
+    }
+    while path.ends_with("/") {
+        path = path[0..path.len() - 1u64]
+    }
+    let out = "${proto}://${host}"
+    if port != "" {
+        out.push(":${port}")
+    }
+    out.push(path)
+    if query != "" {
+        out.push("?${query}")
+    }
+    out
+}
+
+/// Whether `u` has a ws/wss scheme (Go `IsValidRelayURL`).
+pub fn is_valid_relay_url(u: str) -> bool {
+    let b: [u8] = u
+    for c in b {
+        if c <= 0x20u8 || c == 0x7fu8 { return false }
+    }
+    let colon = std.bytes.find_byte(b, 0u64, b.len(), 58u8)
+    if colon >= b.len() || colon == 0u64 { return false }
+    let slash = std.bytes.find_byte(b, 0u64, b.len(), 47u8)
+    if slash < colon { return false }
+    if !is_scheme_token(u[0..colon]) { return false }
+    let scheme = lower_ascii(u[0..colon])
+    scheme == "ws" || scheme == "wss"
+}
+
+/// Prefix `reason` with "<prefix>: " unless it already has a space-free
+/// prefix before the first ": " (Go `NormalizeOKMessage`).
+pub fn normalize_ok_message(reason: str, prefix: str) -> str {
+    let b: [u8] = reason
+    let n = b.len()
+    let idx: u64 = n
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if b[i] == 58u8 && b[i + 1u64] == 32u8 {
+            idx = i
+            break
+        }
+        i += 1u64
+    }
+    if idx >= n {
+        return "${prefix}: ${reason}"
+    }
+    let head_space = std.bytes.find_byte(b, 0u64, idx, 32u8)
+    if head_space < idx {
+        return "${prefix}: ${reason}"
+    }
+    reason.clone()
+}
+
+priv fn is_scheme_token(s: str) -> bool {
+    if s == "" { return false }
+    let b: [u8] = s
+    let first = b[0u64]
+    let alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !alpha { return false }
+    for c in b {
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    bytes_to_owned_str(out)
+}

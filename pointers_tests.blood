@@ -1,0 +1,89 @@
+// Pointer round trips, following ../nostr/pointers.go semantics (the Go
+// repo has no dedicated pointers_test.go; these mirror its constructors).
+namespace nostr
+
+test "profile pointer" {
+    let pk_hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    let tag = Tag { items: ["p", pk_hex.clone(), "wss://x.com"] }
+    let p = profile_pointer_from_tag(tag)?
+    assert p.pubkey.hex() == pk_hex
+    assert p.relays == ["wss://x.com"]
+    assert p.as_tag() == tag
+    assert p.as_tag_reference() == pk_hex
+    if p.as_filter().authors is .Some(authors) {
+        assert authors.len() == 1u64 && authors[0].hex() == pk_hex
+    } else {
+        assert false
+    }
+    assert !p.matches_event(Event.new())
+    // No relay hint.
+    let p2 = profile_pointer_from_tag(Tag { items: ["p", pk_hex.clone()] })?
+    assert p2.relays.is_empty()
+    assert p2.as_tag() == Tag { items: ["p", pk_hex.clone()] }
+    // Invalid relay URL hint is dropped.
+    let p3 = profile_pointer_from_tag(Tag { items: ["p", pk_hex.clone(), "not a url"] })?
+    assert p3.relays.is_empty()
+    let bad: bool = try { profile_pointer_from_tag(Tag { items: ["p"] })?; false } catch { std.Malformed { .. } => true }
+    assert bad
+}
+
+test "event pointer" {
+    let id_hex = "dc90c95f09947507c1044e8f48bcf6350aa6bff1507dd4acfc755b9239b5c962"
+    let pk_hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    let tag = Tag { items: ["e", id_hex.clone(), "wss://x.com", pk_hex.clone()] }
+    let p = event_pointer_from_tag(tag)?
+    assert p.id.hex() == id_hex
+    assert p.relays == ["wss://x.com"]
+    assert p.author.hex() == pk_hex
+    assert p.as_tag() == tag
+    assert p.as_tag_reference() == id_hex
+    if p.as_filter().ids is .Some(ids) {
+        assert ids.len() == 1u64 && ids[0].hex() == id_hex
+    } else {
+        assert false
+    }
+    let evt = Event { id: p.id, ..Event.new() }
+    assert p.matches_event(evt)
+    assert !p.matches_event(Event.new())
+    let bare = event_pointer_from_tag(Tag { items: ["e", id_hex.clone()] })?
+    assert bare.as_tag() == Tag { items: ["e", id_hex.clone()] }
+}
+
+test "entity pointer" {
+    let pk_hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    let addr = "30023:${pk_hex}:my-article"
+    let p = parse_addr_string(addr)?
+    assert p.kind == KindArticle
+    assert p.pubkey.hex() == pk_hex
+    assert p.identifier == "my-article"
+    assert p.as_tag_reference() == addr
+    assert p.as_tag() == Tag { items: ["a", addr] }
+    let f = p.as_filter()
+    assert f.kinds == .Some([KindArticle])
+    if f.tags is .Some(tags) {
+        assert tags.get("d") == .Some(["my-article"])
+    } else {
+        assert false
+    }
+    let evt = Event {
+        pubkey: PubKey.must_from_hex(pk_hex),
+        kind: KindArticle,
+        tags: Tags { items: [Tag { items: ["d", "my-article"] }] },
+        ..Event.new()
+    }
+    assert p.matches_event(evt)
+    let other = Event { tags: Tags { items: [Tag { items: ["d", "nope"] }] }, ..evt }
+    assert !p.matches_event(other)
+    // Identifier may itself contain colons; kind wraps like Go uint16.
+    let p2 = entity_pointer_from_tag(Tag { items: ["a", "1:${pk_hex}:a:b:c", "wss://y.com"] })?
+    assert p2.identifier == "a:b:c"
+    assert p2.relays_is_one()
+    let bad: bool = try { parse_addr_string("30023:${pk_hex}")?; false } catch { std.Malformed { .. } => true }
+    assert bad
+    let bad_kind: bool = try { parse_addr_string("70000:${pk_hex}:x")?; false } catch { std.Malformed { .. } => true }
+    assert bad_kind
+}
+
+priv fn EntityPointer.relays_is_one(p: EntityPointer) -> bool {
+    p.relays.len() == 1u64 && p.relays[0] == "wss://y.com"
+}
