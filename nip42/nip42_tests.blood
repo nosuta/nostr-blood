@@ -55,5 +55,10 @@ test "validate auth event failures" {
         let no_chal = evt.clone()
         no_chal.tags = nostr.Tags { items: [nostr.Tag { items: ["relay", "wss://x.com"] }] }
         assert validate_code(no_chal, "chal-1", "wss://x.com", now) == 7u64
+        // Upstream 1e42994: a missing "relay" tag must fail validation,
+        // not panic (the Go fork dereferenced a nil tag there).
+        let no_relay = evt.clone()
+        no_relay.tags = nostr.Tags { items: [nostr.Tag { items: ["challenge", "chal-1"] }] }
+        assert validate_code(no_relay, "chal-1", "wss://x.com", now) == 9u64
     }
 }

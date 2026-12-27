@@ -1,0 +1,47 @@
+// Phase 7 shared-testdata check: every event in the Go fork's
+// ../nostr/testdata/messages.jsonl (real nak EVENT envelopes) must parse,
+// check its ID, and verify its signature here. Opt-in like the live-relay
+// test: set NOSTR_BLOOD_TESTDATA_MESSAGES to the file path to enable;
+// skipped otherwise so the default suite stays hermetic and in-repo.
+//
+// The file hard-wraps at 65535 bytes, splitting a few huge envelopes
+// across lines, so lines are accumulated until one parses as a complete
+// envelope (a raw newline cannot occur inside a JSON string, so joining
+// fragments without a separator reconstructs the original bytes).
+namespace nostr
+
+test "testdata messages.jsonl events ingest and verify" {
+    provide { Shim, std.sys.Host } {
+        let path = std.sys.Env.var("NOSTR_BLOOD_TESTDATA_MESSAGES") ?? ""
+        if path == "" {
+            return
+        }
+        let text = std.sys.Fs.read_text(path)?
+        let checked: u64 = 0u64
+        let buf = ""
+        for line in text.lines() {
+            if line.len() == 0u64 {
+                continue
+            }
+            buf.push(line)
+            let env_opt: Option<Envelope> = try { .Some(parse_message(buf)?) } catch {
+                ParseError.UnknownLabel | ParseError.InvalidJsonEnvelope | ParseError.Malformed { .. } => .None,
+            }
+            match env_opt {
+                .Some(.Event { event, .. }) => {
+                    assert event.check_id()
+                    assert event.verify_id_and_signature()
+                    checked += 1u64
+                    buf = ""
+                },
+                .Some(_) => {
+                    // Complete non-EVENT envelope (the file has an EOSE).
+                    buf = ""
+                },
+                .None => {},
+            }
+        }
+        assert buf == ""
+        assert checked > 0u64
+    }
+}

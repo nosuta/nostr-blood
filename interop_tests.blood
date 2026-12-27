@@ -1,0 +1,64 @@
+// Phase 7 interop vectors: events signed by the Go fork (../nostr) that
+// this implementation must ingest, and events signed here (deterministic
+// aux = 0 through schnorr_sign, replicating Event.sign) that the Go fork
+// verifies with VerifyIDAndSignature (checked with a throwaway Go harness
+// against fork head 11e0693; IDs are byte-identical across implementations,
+// signatures differ because the nonce/aux schemes differ — both are valid
+// BIP340). Fixed test secret key 1 throughout; test material only.
+namespace nostr
+
+priv const GO_SIGNED: Vec<str> = [
+    r##"{"kind":1,"id":"e470e7175dfef79f038a20553172961cfc7774f6c85f475715bad311cd272f5a","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"tags":[["t","x"]],"content":"hello interop","sig":"25ba1901e04a691d1d6ec7a64254be1503616fda9008d5f288ffc106a8c1577196a9de8b272893d88b0d687e195c5a90fca0e0693991e50fb0321048d57b6f8b"}"##,
+    r##"{"kind":1,"id":"4739f3d539bb910b7ae1956b691ea57fe14d90488e1ffb86b5b58fa641df65ef","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000001,"tags":[["e","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],["p","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],"content":"héllo\n\t\"quoted\" \u0008\u000c emoji 😀 \u2028end","sig":"1cb77db54f7641d3b3a902dec192ba04f0e2069f19646adc19ef88216604941f6fa929c29ffddb057ffb13626e3a4e99c30f76ad5f41e4249f277f100d7eabc0"}"##,
+    r##"{"kind":30023,"id":"f13a81b27a209919d8b5f1194cea6d66f26d1f19127aa273f425fe318effddb3","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000002,"tags":[["d",""],["title","日本語タイトル"],["published_at","1700000002"]],"content":"# 見出し\n\n本文 *markdown* https://example.com/?a=1\u0026b=2","sig":"45fe2a15e04838c6aea9b9230df26665d3bd39a3bf17b6389ae193debf9c5df10d2bcaef4fdef04efe3e8c648c1ef77bffb6faf5fbf41da9dfa57208acdb574f"}"##,
+]
+
+priv const BLOOD_SIGNED: Vec<str> = [
+    r##"{"id":"e470e7175dfef79f038a20553172961cfc7774f6c85f475715bad311cd272f5a","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"kind":1,"tags":[["t","x"]],"content":"hello interop","sig":"a2dfcdf9ab8bf7c1846b18a6f4af2835e54ddd0e0177bd75401473dfcce7a0b3385539d2210cb4034a554f602cb94c6ae82f3f18b9397dae6c08073693a2e933"}"##,
+    r##"{"id":"4739f3d539bb910b7ae1956b691ea57fe14d90488e1ffb86b5b58fa641df65ef","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000001,"kind":1,"tags":[["e","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],["p","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],"content":"héllo\n\t\"quoted\" \u0008\u000c emoji 😀 \u2028end","sig":"32c62c72272a4843ec152d7f29f3c00509f0b1aaba8b9a7d6986eb1def831a41263c39b66d4b9e64903eca26c7cc11835b230c654df830a4969b9d5f75d08605"}"##,
+    r##"{"id":"f13a81b27a209919d8b5f1194cea6d66f26d1f19127aa273f425fe318effddb3","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000002,"kind":30023,"tags":[["d",""],["title","日本語タイトル"],["published_at","1700000002"]],"content":"# 見出し\n\n本文 *markdown* https://example.com/?a=1&b=2","sig":"bb2bfc69c219fc148236326f31bd2b554fb2cda84d65281155ca2d754fecf9b32c88771db84882b6fce33dd03b1819c7997a50faff2ed040ab560d812256b52d"}"##,
+]
+
+test "go-signed events verify and ingest here" {
+    provide { Shim } {
+        for line in GO_SIGNED {
+            let evt = Event.from_json(line)?
+            assert evt.check_id()
+            assert evt.verify_id_and_signature()
+            assert evt.pubkey.hex() == "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+            // Re-encoding through the Blood JSON writer still verifies.
+            let roundtrip = Event.from_json(evt.to_json())?
+            assert roundtrip == evt
+            assert roundtrip.verify_id_and_signature()
+        }
+    }
+}
+
+test "blood-signed events verify here" {
+    provide { Shim } {
+        for line in BLOOD_SIGNED {
+            let evt = Event.from_json(line)?
+            assert evt.check_id()
+            assert evt.verify_id_and_signature()
+        }
+        // Cross-implementation invariant: the same unsigned bodies hash to
+        // the same IDs in Go and here.
+        for i in 0..GO_SIGNED.len() {
+            assert Event.from_json(GO_SIGNED[i])?.id == Event.from_json(BLOOD_SIGNED[i])?.id
+        }
+    }
+}
+
+test "interop vectors reject tampering" {
+    provide { Shim } {
+        let evt = Event.from_json(GO_SIGNED[0])?
+        let tampered = evt.clone()
+        tampered.content = "hello interop!"
+        assert !tampered.check_id()
+        assert !tampered.verify_id_and_signature()
+        let bad_sig = evt.clone()
+        bad_sig.sig = Sig.must_from_hex("00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+        assert bad_sig.check_id()
+        assert !bad_sig.verify_id_and_signature()
+    }
+}

@@ -150,26 +150,56 @@ then transport, then the long tail of NIPs, web last.
 
 ## Phase 6 — Web (JS host)
 
-- [ ] JS host (`web/`): owns browser `WebSocket`s, `fetch`, entropy
-      (`crypto.getRandomValues`), and a clock; Blood side is
-      delivery/pump-driven (`deliver(conn_id, bytes)`, `pump(now_ms)`,
-      `complete_fetch(id, bytes)` exports; `send_text`/`open`/`fetch`
-      imports). Single-threaded wasm ⇒ no blocking reads; pool must make
-      progress inside delivery calls.
+- [x] Web host contract decided (2026-12-28): `docs/WEB_HOST_CONTRACT.md`
+      — JS→Blood exports `deliver_open`/`deliver_text`/`deliver_pong`/
+      `deliver_close`, `pump(now_ms)`, `complete_fetch`/`fail_fetch`;
+      Blood→JS imports `host_open`/`host_send_text`/`host_ping`/
+      `host_close`/`host_fetch`/`host_random`/`host_now_ms`. Notable
+      decision: browser WebSockets expose no ping API, so `host_ping` is
+      a local liveness ack and the core's 3-strike ping close is inert
+      on web (close/error events carry liveness).
+- [ ] JS host implementation (`web/host.js`, single source here) and the
+      delivery-driven web pool shell over PoolCore, per the contract.
+      Single-threaded wasm ⇒ no blocking reads; pool makes progress
+      inside delivery calls.
 - [ ] Re-verify both wasm targets in a real browser harness (worker),
       mirroring `../nostr/relay_js_test.go` scenarios.
-- [ ] Integration decision with ../blooder (worker entry lives there;
-      this repo provides transport + JS host assets).
+- [x] Integration decision with ../blooder: worker entry lives there;
+      this repo provides transport + JS host assets. Breaking contract
+      changes land in lockstep between the two repos.
 
 ## Phase 7 — Interop & parity
 
-- [ ] Cross-check: events signed here verify in Go `../nostr`; Go-signed
-      events verify and ingest here (shared `testdata/`).
-- [ ] Review upstream go-nostr commits since `../nostr/UPSTREAM_BASE`
-      for client-side changes worth porting (manual cherry-pick process
-      from `../nostr/FORK_MAINTENANCE.md` no longer applies — this repo
-      tracks behavior, not code).
-- [ ] Live-relay smoke (opt-in): connect, REQ, AUTH, publish, EOSE.
+- [x] Cross-check done (2026-12-28): the same three fixed events (secret
+      key 1; plain, control-char/unicode, and tag-heavy bodies) hash to
+      byte-identical IDs in Go and here. Go-signed events ingest and
+      verify here, and Blood-signed events verify in the Go fork
+      (`VerifyIDAndSignature`, fork head `11e0693`) — vectors and tamper
+      rejection live in `interop_tests.blood` (inline, per repo
+      convention). The shared `../nostr/testdata/messages.jsonl` ingest
+      check is the opt-in `testdata_tests.blood` (all 532 EVENT envelopes
+      parse, check ID, and verify; enable with
+      `NOSTR_BLOOD_TESTDATA_MESSAGES=<path>`).
+- [x] Upstream review done (2026-12-28) since `../nostr/UPSTREAM_BASE`
+      (`26892fc`): the gitnostr mirror (`8f05cbe`) adds only the nip0a
+      DHT package (not ported; unused by concord). Canonical GitHub
+      (`18369d4`) has 15 client-path commits, all reviewed: pool
+      reconnect rework and relay race/cleanup are Go pool/goroutine
+      internals (the fork pool already diverges; the Blood shell is
+      caller-driven — not ported), nip44/nip11/logging-default commits
+      are cosmetic or N/A, the gonuts bump rides with deferred nip60/61,
+      the Pointer hidden-nil removal is unrepresentable in the Blood
+      enum, and `57683d4` (nip46 label) is already in the fork. Two
+      behavioral fixes were checked against Blood and needed no code
+      change: nip27 `ws://` prefix parsing (`dde31e3`, regression test in
+      `nip27/blocks_tests.blood`) and nip42 missing-`relay`-tag handling
+      (`1e42994`, already a typed `MissingRelayTag` error; regression
+      test in `nip42/nip42_tests.blood`). Bumping `UPSTREAM_BASE` in
+      `../nostr` itself remains that repo's maintainer step.
+- [x] Live-relay smoke (opt-in): covered by the Phase 4
+      `transport/live_tests.blood` (connect → AUTH → publish/OK → REQ
+      fetch/EOSE, verified end-to-end against a temporary Go relay);
+      rerun anytime with `NOSTR_BLOOD_LOCAL_RELAY=ws://127.0.0.1:7777`.
 
 ## Open questions
 

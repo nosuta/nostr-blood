@@ -46,6 +46,21 @@ test "parse blocks urls" {
     assert blocks[10].start == 419u64
 }
 
+test "parse blocks ws url" {
+    // Upstream dde31e3: ws:// (not just wss://) must parse as an external
+    // pointer starting at the "w".
+    let blocks = parse("relay ws://oa.ao now")
+    assert blocks.len() == 3u64
+    assert blocks[0].text == "relay "
+    assert blocks[1].text == "ws://oa.ao"
+    assert blocks[1].start == 6u64
+    match blocks[1].pointer.clone() {
+        .Some(.External(ep)) => { assert ep.thing == "ws://oa.ao" },
+        _ => { assert false },
+    }
+    assert blocks[2].text == " now"
+}
+
 test "parse blocks simple url" {
     let blocks = parse("go to https://ok.com/ now")
     assert blocks.len() == 3u64
