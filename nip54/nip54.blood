@@ -1,0 +1,1157 @@
+// NIP-54 wiki articles: identifier normalization and article HTML.
+// Ported from ../nostr/nip54/nip54.go. NormalizeIdentifier uses the same
+// restricted NFKC tables as nip49 (see there for the coverage note).
+//
+// ArticleAsHTML implements a djot subset (paragraphs, headings with slug
+// ids, emphasis/strong, links/images/autolinks, code spans/blocks,
+// lists, blockquotes, tables, thematic breaks, sub/superscript,
+// highlight/insert/delete spans, and smart punctuation). Full djot
+// (attributes, footnotes, definition lists, div fences, heading sections,
+// math) is not covered.
+namespace nostr.nip54
+
+/// NFKC-normalize, lowercase, and dash-join word runs (Go
+/// `NormalizeIdentifier`).
+pub fn normalize_identifier(name: str) -> str {
+    let bytes = nostr.nip49.normalize_nfkc(name.clone())
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? std.text.from_utf8_lossy(bytes.view_of())
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    for cp in text.chars() {
+        let c = lower_rune(cp)
+        if is_letter_or_number(c) {
+            push_utf8(mut word, c)
+        } else if word.len() > 0u64 {
+            words.push(bytes_to_str(word.clone()))
+            word.clear()
+        }
+    }
+    if word.len() > 0u64 {
+        words.push(bytes_to_str(word.clone()))
+    }
+    join_strs(words, "-")
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+priv fn join_strs(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for p in parts {
+        if first {
+            first = false
+        } else {
+            out.push(sep.clone())
+        }
+        out.push(p.clone())
+    }
+    out
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte(((cp & 0x3Fu32) | 0x80u32).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((((cp >> 6u32) & 0x3Fu32) | 0x80u32).to_u8())
+        out.push_byte(((cp & 0x3Fu32) | 0x80u32).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((((cp >> 12u32) & 0x3Fu32) | 0x80u32).to_u8())
+        out.push_byte((((cp >> 6u32) & 0x3Fu32) | 0x80u32).to_u8())
+        out.push_byte(((cp & 0x3Fu32) | 0x80u32).to_u8())
+    }
+}
+
+priv fn lower_rune(cp: u32) -> u32 {
+    if cp >= 0x41u32 && cp <= 0x5Au32 {
+        return cp + 32u32
+    }
+    if cp >= 0xC0u32 && cp <= 0xDEu32 && cp != 0xD7u32 {
+        return cp + 32u32
+    }
+    if cp >= 0x391u32 && cp <= 0x3A1u32 {
+        return cp + 32u32
+    }
+    if cp >= 0x3A3u32 && cp <= 0x3ABu32 {
+        return cp + 32u32
+    }
+    if cp >= 0x400u32 && cp <= 0x40Fu32 {
+        return cp + 80u32
+    }
+    if cp >= 0x410u32 && cp <= 0x42Fu32 {
+        return cp + 32u32
+    }
+    cp
+}
+
+priv fn is_letter_or_number(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+    }
+    if cp == 0xADu32 {
+        return false
+    }
+    if cp >= 0x2000u32 && cp <= 0x2FFFu32 {
+        return false
+    }
+    if cp >= 0x3000u32 && cp <= 0x303Fu32 {
+        return false
+    }
+    if cp >= 0xFE00u32 && cp <= 0xFE0Fu32 {
+        return false
+    }
+    if cp >= 0xFF01u32 && cp <= 0xFF0Fu32 {
+        return false
+    }
+    if cp >= 0xFF1Au32 && cp <= 0xFF20u32 {
+        return false
+    }
+    if cp >= 0xFF3Bu32 && cp <= 0xFF40u32 {
+        return false
+    }
+    if cp >= 0xFF5Bu32 && cp <= 0xFF65u32 {
+        return false
+    }
+    true
+}
+
+/// Render article content (djot subset, see file header) to HTML.
+pub fn article_as_html(content: str) -> str {
+    let refs: Map<str, str> = Map.new()
+    let kept_lines: Vec<str> = []
+    for line in content.lines() {
+        match parse_ref_def(line.clone()) {
+            .Some((label, url)) => {
+                refs.insert(label, url)
+            }
+            .None => {
+                kept_lines.push(line.clone())
+            }
+        }
+    }
+    render_blocks(kept_lines, refs)
+}
+
+priv fn parse_ref_def(line: str) -> Option<(str, str)> {
+    let t = trim_start(line.clone())
+    if !t.starts_with("[") {
+        return .None
+    }
+    let close = find_byte_str(t.clone(), 93u8) ?? return .None
+    if !(close + 2u64 < t.len() && t.byte(close + 1u64) == 58u8) {
+        return .None
+    }
+    let label = normalize_label(t[1u64..close].clone())
+    if label == "" {
+        return .None
+    }
+    let url = trim_space(t[close + 2u64..].clone())
+    if url == "" {
+        return .None
+    }
+    // Destination may continue on the next line in Go djot; single-line only here.
+    let dest = url.split(" ")[0].clone()
+    .Some((label, dest))
+}
+
+priv fn normalize_label(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for cp in s.chars() {
+        push_utf8(mut buf, lower_rune(cp))
+    }
+    bytes_to_str(buf)
+}
+
+priv fn trim_start(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    s[i..].clone()
+}
+
+priv fn trim_space(s: str) -> str {
+    let t = trim_start(s.clone())
+    let b: [u8] = t
+    let end: u64 = b.len()
+    while end > 0u64 && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    t[0..end].clone()
+}
+
+priv fn find_byte_str(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let at = std.bytes.find_byte(b, 0u64, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+priv fn render_blocks(lines: Vec<str>, refs: Map<str, str>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let trimmed = trim_space(line.clone())
+        if trimmed == "" {
+            i += 1u64
+            continue
+        }
+        // Fenced code.
+        if is_fence(line.clone()) {
+            let fence_len = count_leading(line.clone(), 96u8)
+            let info = trim_space(line[fence_len..].clone())
+            let body: Vec<str> = []
+            i += 1u64
+            while i < lines.len() && !(count_leading(lines[i].clone(), 96u8) >= fence_len && trim_space(lines[i].clone()) == backticks(fence_len)) {
+                body.push(lines[i].clone())
+                i += 1u64
+            }
+            if i < lines.len() {
+                i += 1u64
+            }
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            if info == "=html" {
+                for bl in body {
+                    out.push(bl.clone())
+                    out.push("\n")
+                }
+            } else {
+                out.push("<pre><code>")
+                if info != "" {
+                    // djot puts the language elsewhere; keep a plain pre/code for the subset.
+                }
+                for bl in body {
+                    out.push(escape_html(bl.clone()))
+                    out.push("\n")
+                }
+                out.push("</code></pre>")
+            }
+            continue
+        }
+        // Heading.
+        let heading = parse_heading(line.clone())
+        if heading is .Some(h) {
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            out.push("<h${h.0} id=\"${slugify(h.1.clone())}\">${inline(h.1.clone(), refs.clone())}</h${h.0}>")
+            i += 1u64
+            continue
+        }
+        // Thematic break.
+        if is_hr(trimmed.clone()) {
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            out.push("<hr>")
+            i += 1u64
+            continue
+        }
+        // Blockquote.
+        if line.starts_with(">") {
+            let inner: Vec<str> = []
+            while i < lines.len() && lines[i].starts_with(">") {
+                let stripped = lines[i][1u64..].clone()
+                if stripped.starts_with(" ") {
+                    stripped = stripped[1u64..].clone()
+                }
+                inner.push(stripped)
+                i += 1u64
+            }
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            out.push("<blockquote>\n${render_blocks(inner, refs.clone())}\n</blockquote>")
+            continue
+        }
+        // Lists.
+        let list_kind = list_marker(line.clone())
+        if list_kind is .Some(lm) {
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            let (rendered, consumed) = render_list(lines.clone(), i, lm, refs.clone())
+            out.push(rendered)
+            i += consumed
+            continue
+        }
+        // Table.
+        if line.starts_with("|") && i + 1u64 < lines.len() && is_table_delim(lines[i + 1u64].clone()) {
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            let (rendered, consumed) = render_table(lines.clone(), i, refs.clone())
+            out.push(rendered)
+            i += consumed
+            continue
+        }
+        // Paragraph: collect until a blank line.
+        let para: Vec<str> = []
+        while i < lines.len() {
+            let l = lines[i].clone()
+            if trim_space(l.clone()) == "" {
+                break
+            }
+            if !para.is_empty() && (parse_heading(l.clone()) is .Some(_) || is_fence(l.clone()) || l.starts_with(">") || list_marker(l.clone()) is .Some(_) || is_hr(trim_space(l.clone()))) {
+                break
+            }
+            para.push(l)
+            i += 1u64
+        }
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push("<p>${inline(join_lines(para), refs.clone())}</p>")
+    }
+    out
+}
+
+priv fn backticks(n: u64) -> str {
+    let s = ""
+    for _ in 0..n {
+        s.push("`")
+    }
+    s
+}
+
+priv fn is_fence(line: str) -> bool {
+    count_leading(line.clone(), 96u8) >= 3u64
+}
+
+priv fn count_leading(line: str, byte: u8) -> u64 {
+    let b: [u8] = line
+    let n: u64 = 0u64
+    while n < b.len() && b[n] == byte {
+        n += 1u64
+    }
+    n
+}
+
+priv fn parse_heading(line: str) -> Option<(u64, str)> {
+    let n = count_leading(line.clone(), 35u8)
+    if n == 0u64 || n > 6u64 {
+        return .None
+    }
+    let b: [u8] = line
+    if n >= b.len() || b[n] != 32u8 {
+        return .None
+    }
+    .Some((n, trim_space(line[n + 1u64..].clone())))
+}
+
+priv fn slugify(text: str) -> str {
+    let out = ""
+    let last_dash = true
+    for cp in text.chars() {
+        let c = cp
+        if is_letter_or_number(c) {
+            push_utf8_str(mut out, c)
+            last_dash = false
+        } else if c == 45u32 {
+            if !last_dash {
+                out.push("-")
+                last_dash = true
+            }
+        } else if c == 32u32 || c == 9u32 {
+            if !last_dash {
+                out.push("-")
+                last_dash = true
+            }
+        }
+    }
+    trim_dashes(out)
+}
+
+priv fn trim_dashes(s: str) -> str {
+    let t = s.clone()
+    while t.starts_with("-") {
+        t = t[1u64..].clone()
+    }
+    while t.ends_with("-") {
+        t = t[0..t.len() - 1u64].clone()
+    }
+    t
+}
+
+priv fn push_utf8_str(mut out: str, cp: u32) {
+    let b = std.bytes.Bytes.new()
+    push_utf8(mut b, cp)
+    out.push(bytes_to_str(b))
+}
+
+priv fn is_hr(trimmed: str) -> bool {
+    if trimmed.len() < 3u64 {
+        return false
+    }
+    let b: [u8] = trimmed
+    let marker = b[0u64]
+    if marker != 42u8 && marker != 45u8 && marker != 95u8 {
+        return false
+    }
+    let count: u64 = 0u64
+    for c in b {
+        if c == marker {
+            count += 1u64
+        } else if c != 32u8 {
+            return false
+        }
+    }
+    count >= 3u64
+}
+
+priv fn list_marker(line: str) -> Option<(bool, u64)> {
+    let t = trim_start(line.clone())
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+        return .Some((false, 0u64))
+    }
+    let b: [u8] = t
+    let digits: u64 = 0u64
+    while digits < b.len() && b[digits] >= 48u8 && b[digits] <= 57u8 {
+        digits += 1u64
+    }
+    if digits >= 1u64 && digits + 1u64 < b.len() && (b[digits] == 46u8 || b[digits] == 41u8) && b[digits + 1u64] == 32u8 {
+        let start = try { std.num.parse_u64(t[0..digits].clone())? } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        return .Some((true, start))
+    }
+    .None
+}
+
+priv fn render_list(lines: Vec<str>, start: u64, marker: (bool, u64), refs: Map<str, str>) -> (str, u64) {
+    let (ordered, first_num) = marker
+    let items: Vec<str> = []
+    let i: u64 = start
+    while i < lines.len() {
+        let line = lines[i].clone()
+        match list_marker(line.clone()) {
+            .Some((ord2, _)) => {
+                if ord2 != ordered {
+                    break
+                }
+                items.push(list_item_text(line.clone()))
+                i += 1u64
+            }
+            .None => {
+                if line.starts_with("  ") && !items.is_empty() {
+                    let last_idx = items.len() - 1u64
+                    items[last_idx] = "${items[last_idx]}\n${trim_space(line.clone())}"
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let tag = if ordered { "ol" } else { "ul" }
+    let out = ""
+    if ordered && first_num != 1u64 {
+        out.push("<ol start=\"${first_num}\">")
+    } else {
+        out.push("<${tag}>")
+    }
+    for item in items {
+        out.push("\n<li>${inline(item.clone(), refs.clone())}</li>")
+    }
+    out.push("\n</${tag}>")
+    (out, i - start)
+}
+
+priv fn list_item_text(line: str) -> str {
+    let t = trim_start(line.clone())
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+        return t[2u64..].clone()
+    }
+    let b: [u8] = t
+    let digits: u64 = 0u64
+    while digits < b.len() && b[digits] >= 48u8 && b[digits] <= 57u8 {
+        digits += 1u64
+    }
+    trim_start(t[digits + 2u64..].clone())
+}
+
+priv fn is_table_delim(line: str) -> bool {
+    let t = trim_space(line.clone())
+    if !t.starts_with("|") {
+        return false
+    }
+    let cells = split_table_cells(t.clone())
+    for cell in cells {
+        let c = trim_space(cell.clone())
+        if c == "" {
+            continue
+        }
+        let cb: [u8] = c
+        for ch in cb {
+            if ch != 45u8 && ch != 58u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn split_table_cells(line: str) -> Vec<str> {
+    let cells: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let b: [u8] = line
+    let i: u64 = 0u64
+    let in_code = false
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 && i + 1u64 < b.len() {
+            cur.push_byte(b[i + 1u64])
+            i += 2u64
+            continue
+        }
+        if c == 96u8 {
+            in_code = !in_code
+            cur.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if c == 124u8 && !in_code {
+            cells.push(bytes_to_str(cur.clone()))
+            cur.clear()
+            i += 1u64
+            continue
+        }
+        cur.push_byte(c)
+        i += 1u64
+    }
+    cells.push(bytes_to_str(cur.clone()))
+    // Drop empty ends from leading/trailing pipes.
+    let start_idx: u64 = 0u64
+    let end_idx: u64 = cells.len()
+    if !cells.is_empty() && trim_space(cells[0].clone()) == "" {
+        start_idx = 1u64
+    }
+    if end_idx > start_idx && trim_space(cells[end_idx - 1u64].clone()) == "" {
+        end_idx -= 1u64
+    }
+    cells.slice(start_idx, end_idx)
+}
+
+priv fn render_table(lines: Vec<str>, start: u64, refs: Map<str, str>) -> (str, u64) {
+    let header = split_table_cells(lines[start].clone())
+    let delims = split_table_cells(lines[start + 1u64].clone())
+    let aligns: Vec<str> = []
+    for d in delims {
+        let t = trim_space(d.clone())
+        let left = t.starts_with(":")
+        let right = t.ends_with(":")
+        if left && right {
+            aligns.push("center")
+        } else if right {
+            aligns.push("right")
+        } else if left {
+            aligns.push("left")
+        } else {
+            aligns.push("")
+        }
+    }
+    let out = "<table>\n<thead>\n<tr>"
+    for idx in 0..header.len() {
+        let cell = header[idx].clone()
+        let align = aligns[idx].clone()
+        if align == "" {
+            out.push("<th>${inline(trim_space(cell.clone()), refs.clone())}</th>")
+        } else {
+            out.push("<th style=\"text-align: ${align};\">${inline(trim_space(cell.clone()), refs.clone())}</th>")
+        }
+    }
+    out.push("</tr>\n</thead>\n<tbody>")
+    let i: u64 = start + 2u64
+    while i < lines.len() && lines[i].starts_with("|") {
+        out.push("\n<tr>")
+        let cells = split_table_cells(lines[i].clone())
+        for idx in 0..cells.len() {
+            let cell = cells[idx].clone()
+            let align = aligns[idx].clone()
+            if align == "" {
+                out.push("<td>${inline(trim_space(cell.clone()), refs.clone())}</td>")
+            } else {
+                out.push("<td style=\"text-align: ${align};\">${inline(trim_space(cell.clone()), refs.clone())}</td>")
+            }
+        }
+        out.push("</tr>")
+        i += 1u64
+    }
+    out.push("\n</tbody>\n</table>")
+    (out, i - start)
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for l in lines {
+        if first {
+            first = false
+        } else {
+            out.push("\n")
+        }
+        out.push(l.clone())
+    }
+    out
+}
+
+priv fn escape_html(s: str) -> str {
+    let out = ""
+    for cp in s.chars() {
+        match cp {
+            38u32 => { out.push("&amp;") },
+            60u32 => { out.push("&lt;") },
+            62u32 => { out.push("&gt;") },
+            _ => { push_utf8_str(mut out, cp) },
+        }
+    }
+    out
+}
+
+priv fn escape_attr(s: str) -> str {
+    let out = ""
+    for cp in s.chars() {
+        match cp {
+            38u32 => { out.push("&amp;") },
+            34u32 => { out.push("&quot;") },
+            60u32 => { out.push("&lt;") },
+            62u32 => { out.push("&gt;") },
+            _ => { push_utf8_str(mut out, cp) },
+        }
+    }
+    out
+}
+
+priv fn inline(text: str, refs: Map<str, str>) -> str {
+    render_inline(text.clone(), refs, 0u64)
+}
+
+priv fn render_inline(text: str, refs: Map<str, str>, depth: u64) -> str {
+    if depth > 20u64 {
+        return escape_html(text.clone())
+    }
+    let b: [u8] = text
+    let out = ""
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 && i + 1u64 < b.len() {
+            let n = b[i + 1u64]
+            if n == 10u8 {
+                out.push("\n")
+            } else {
+                push_byte_str(mut out, n)
+            }
+            i += 2u64
+            continue
+        }
+        if c == 96u8 {
+            let run = count_run(b, i, 96u8)
+            let close = find_backtick_close(b, i + run, run)
+            let content_end = close ?? b.len()
+            let content = text[i + run..content_end].clone()
+            if content.starts_with(" ") && content.ends_with(" ") && trim_space(content.clone()) != "" {
+                content = content[1u64..content.len() - 1u64].clone()
+            }
+            let after = if close is .Some(cl) { cl + run } else { b.len() }
+            if after + 6u64 <= b.len() && slice_eq(b, after, after + 6u64, "{=html}") {
+                out.push(content.clone())
+                i = after + 6u64
+            } else {
+                out.push("<code>${escape_html(content.clone())}</code>")
+                i = after
+            }
+            continue
+        }
+        if c == 123u8 {
+            match braced_span(text.clone(), i) {
+                .Some((tag, inner, next)) => {
+                    out.push("<${tag}>${render_inline(inner.clone(), refs.clone(), depth + 1u64)}</${tag}>")
+                    i = next
+                    continue
+                }
+                .None => {},
+            }
+            // Attribute block after an element: consume and ignore (subset).
+            match find_byte_from(b, i, 125u8) {
+                .Some(close_rel) => {
+                    i = i + close_rel + 1u64
+                    continue
+                }
+                .None => {},
+            }
+            out.push("{")
+            i += 1u64
+            continue
+        }
+        if c == 60u8 {
+            match autolink(text.clone(), i) {
+                .Some((html, next)) => {
+                    out.push(html)
+                    i = next
+                    continue
+                }
+                .None => {
+                    out.push("&lt;")
+                    i += 1u64
+                    continue
+                }
+            }
+        }
+        if c == 33u8 && i + 1u64 < b.len() && b[i + 1u64] == 91u8 {
+            match parse_link(text.clone(), i + 1u64, refs.clone()) {
+                .Some((dest, _title, alt_text, next)) => {
+                    out.push("<img alt=\"${escape_attr(alt_text.clone())}\" src=\"${escape_attr(dest.clone())}\">")
+                    i = next
+                    continue
+                }
+                .None => {},
+            }
+            out.push("!")
+            i += 1u64
+            continue
+        }
+        if c == 91u8 {
+            match parse_link(text.clone(), i, refs.clone()) {
+                .Some((dest, _title, link_text, next)) => {
+                    if dest == "" {
+                        out.push("<a>${render_inline(link_text.clone(), refs.clone(), depth + 1u64)}</a>")
+                    } else {
+                        out.push("<a href=\"${escape_attr(dest.clone())}\">${render_inline(link_text.clone(), refs.clone(), depth + 1u64)}</a>")
+                    }
+                    i = next
+                    continue
+                }
+                .None => {},
+            }
+            out.push("[")
+            i += 1u64
+            continue
+        }
+        if c == 42u8 || c == 95u8 {
+            match emphasis_span(text.clone(), i, c, refs.clone(), depth) {
+                .Some((html, next)) => {
+                    out.push(html)
+                    i = next
+                    continue
+                }
+                .None => {},
+            }
+            push_byte_str(mut out, c)
+            i += 1u64
+            continue
+        }
+        if c == 126u8 || c == 94u8 {
+            let sub = c == 126u8
+            match simple_delim_span(text.clone(), i, c, refs.clone(), depth) {
+                .Some((html, next)) => {
+                    out.push(html)
+                    i = next
+                    continue
+                }
+                .None => {},
+            }
+            let _ = sub
+            push_byte_str(mut out, c)
+            i += 1u64
+            continue
+        }
+        if c == 34u8 {
+            let prev_is_space = i == 0u64 || is_space_byte(b[i - 1u64])
+            if prev_is_space {
+                out.push("&ldquo;")
+            } else {
+                out.push("&rdquo;")
+            }
+            i += 1u64
+            continue
+        }
+        if c == 39u8 {
+            let prev_alnum = i > 0u64 && is_word_byte(b[i - 1u64])
+            let next_alnum = i + 1u64 < b.len() && is_word_byte(b[i + 1u64])
+            if prev_alnum {
+                out.push("&rsquo;")
+            } else if next_alnum {
+                out.push("&lsquo;")
+            } else {
+                out.push("&rsquo;")
+            }
+            i += 1u64
+            continue
+        }
+        if c == 45u8 {
+            let run = count_run(b, i, 45u8)
+            if run >= 3u64 {
+                out.push("&mdash;")
+                i += 3u64
+            } else if run == 2u64 {
+                out.push("&ndash;")
+                i += 2u64
+            } else {
+                out.push("-")
+                i += 1u64
+            }
+            continue
+        }
+        if c == 46u8 {
+            let run = count_run(b, i, 46u8)
+            if run >= 3u64 {
+                out.push("&hellip;")
+                i += 3u64
+            } else {
+                out.push(".")
+                i += 1u64
+            }
+            continue
+        }
+        if c == 38u8 {
+            out.push("&amp;")
+            i += 1u64
+            continue
+        }
+        if c == 62u8 {
+            out.push("&gt;")
+            i += 1u64
+            continue
+        }
+        // Plain byte (ASCII or UTF-8 continuation): copy one byte.
+        push_byte_str(mut out, c)
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_byte_str(mut out: str, byte: u8) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(byte)
+    out.push(bytes_to_str(b))
+}
+
+priv fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8
+}
+
+priv fn count_run(b: [u8], from: u64, byte: u8) -> u64 {
+    let n: u64 = 0u64
+    while from + n < b.len() && b[from + n] == byte {
+        n += 1u64
+    }
+    n
+}
+
+priv fn find_backtick_close(b: [u8], from: u64, run: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < b.len() {
+        if b[i] == 96u8 {
+            let r = count_run(b, i, 96u8)
+            if r == run {
+                return .Some(i)
+            }
+            i += r
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn find_byte_from(b: [u8], from: u64, byte: u8) -> Option<u64> {
+    if from >= b.len() {
+        return .None
+    }
+    let at = std.bytes.find_byte(b, from, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at - from) }
+}
+
+priv fn slice_eq(b: [u8], a: u64, z: u64, want: str) -> bool {
+    let wb: [u8] = want
+    if z - a != wb.len() {
+        return false
+    }
+    for i in 0..wb.len() {
+        if b[a + i] != wb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn braced_span(text: str, start: u64) -> Option<(str, str, u64)> {
+    let b: [u8] = text
+    if start + 1u64 >= b.len() {
+        return .None
+    }
+    let kind = b[start + 1u64]
+    let (tag, close_len, open_len): (str, u64, u64) = match kind {
+        61u8 => ("mark", 3u64, 2u64),
+        126u8 => ("sub", 3u64, 2u64),
+        94u8 => ("sup", 3u64, 2u64),
+        45u8 => ("del", 3u64, 2u64),
+        43u8 => ("ins", 3u64, 2u64),
+        95u8 => ("em", 3u64, 2u64),
+        _ => return .None,
+    }
+    let close_marker: Vec<u8> = match kind {
+        61u8 => [61u8, 61u8, 125u8],
+        126u8 => [126u8, 126u8, 125u8],
+        94u8 => [94u8, 94u8, 125u8],
+        45u8 => [45u8, 45u8, 125u8],
+        43u8 => [43u8, 43u8, 125u8],
+        _ => [95u8, 125u8],
+    }
+    let i: u64 = start + open_len
+    while i + close_marker.len() <= b.len() {
+        let matched = true
+        for k in 0..close_marker.len() {
+            if b[i + k] != close_marker[k] {
+                matched = false
+            }
+        }
+        if matched {
+            return .Some((tag, text[start + open_len..i].clone(), i + close_marker.len()))
+        }
+        i += 1u64
+    }
+    let _ = close_len
+    .None
+}
+
+priv fn autolink(text: str, start: u64) -> Option<(str, u64)> {
+    let close = find_byte_from_bytes(text.clone(), start, 62u8) ?? return .None
+    let end = start + close
+    let inner = text[start + 1u64..end].clone()
+    if inner == "" || inner.contains(" ") || inner.contains("\n") {
+        return .None
+    }
+    if inner.contains("@") && !inner.contains(":") {
+        return .Some(("<a href=\"mailto:${escape_attr(inner.clone())}\">${escape_html(inner.clone())}</a>", end + 1u64))
+    }
+    let colon = find_byte_str(inner.clone(), 58u8) ?? return .None
+    if colon == 0u64 {
+        return .None
+    }
+    let scheme = inner[0..colon].clone()
+    let sb: [u8] = scheme
+    let idx: u64 = 0u64
+    while idx < sb.len() {
+        let c = sb[idx]
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8
+        if !ok {
+            return .None
+        }
+        if idx == 0u64 && c >= 48u8 && c <= 57u8 {
+            return .None
+        }
+        idx += 1u64
+    }
+    .Some(("<a href=\"${escape_attr(inner.clone())}\">${escape_html(inner.clone())}</a>", end + 1u64))
+}
+
+priv fn find_byte_from_bytes(text: str, from: u64, byte: u8) -> Option<u64> {
+    let b: [u8] = text
+    if from >= b.len() {
+        return .None
+    }
+    let at = std.bytes.find_byte(b, from, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at - from) }
+}
+
+priv fn parse_link(text: str, start: u64, refs: Map<str, str>) -> Option<(str, str, str, u64)> {
+    let b: [u8] = text
+    // Find matching ] with bracket depth, honoring backslash escapes.
+    let depth: u64 = 0u64
+    let i: u64 = start
+    let close: u64 = b.len()
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 {
+            i += 2u64
+            continue
+        }
+        if c == 91u8 {
+            depth += 1u64
+        } else if c == 93u8 {
+            depth -= 1u64
+            if depth == 0u64 {
+                close = i
+                break
+            }
+        }
+        i += 1u64
+    }
+    if close >= b.len() {
+        return .None
+    }
+    let link_text = text[start + 1u64..close].clone()
+    let after = close + 1u64
+    if after < b.len() && b[after] == 40u8 {
+        // Inline destination (may span lines; newlines are removed).
+        let j = after + 1u64
+        let dest_start = j
+        let dest_end: u64 = j
+        let depth2: u64 = 0u64
+        let found_close = false
+        while j < b.len() {
+            let c = b[j]
+            if c == 92u8 {
+                j += 2u64
+                continue
+            }
+            if c == 40u8 {
+                depth2 += 1u64
+            } else if c == 41u8 {
+                if depth2 == 0u64 {
+                    dest_end = j
+                    found_close = true
+                    break
+                }
+                depth2 -= 1u64
+            }
+            j += 1u64
+        }
+        if !found_close {
+            return .None
+        }
+        let raw_dest = trim_space(unescape_md(text[dest_start..dest_end].clone()))
+        let no_newlines = remove_newlines(raw_dest.clone())
+        let (dest, _title) = split_title(no_newlines.clone())
+        return .Some((dest, "", link_text, dest_end + 1u64))
+    }
+    if after < b.len() && b[after] == 91u8 {
+        let close2 = find_byte_from_bytes(text.clone(), after, 93u8) ?? return .None
+        let label_raw = text[after + 1u64..after + close2].clone()
+        let label = if label_raw == "" { normalize_label(link_text.clone()) } else { normalize_label(label_raw.clone()) }
+        return .Some((refs.get_cloned(label) ?? "", "", link_text, after + close2 + 1u64))
+    }
+    // Shortcut reference.
+    let label = normalize_label(link_text.clone())
+    match refs.get_cloned(label) {
+        .Some(url) => .Some((url, "", link_text, after)),
+        .None => .None,
+    }
+}
+
+priv fn unescape_md(s: str) -> str {
+    let out = ""
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 92u8 && i + 1u64 < b.len() {
+            push_byte_str(mut out, b[i + 1u64])
+            i += 2u64
+        } else {
+            push_byte_str(mut out, b[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn remove_newlines(s: str) -> str {
+    let out = ""
+    for cp in s.chars() {
+        if cp != 10u32 && cp != 13u32 {
+            push_utf8_str(mut out, cp)
+        }
+    }
+    out
+}
+
+priv fn split_title(s: str) -> (str, str) {
+    // Destination may be followed by a quoted title; keep only the dest
+    // (titles are not rendered by this subset beyond href).
+    let t = trim_space(s.clone())
+    let b: [u8] = t
+    let i: u64 = 0u64
+    while i < b.len() && b[i] != 32u8 && b[i] != 9u8 {
+        i += 1u64
+    }
+    if i == 0u64 {
+        return ("", "")
+    }
+    (t[0..i].clone(), "")
+}
+
+priv fn emphasis_span(text: str, start: u64, delim: u8, refs: Map<str, str>, depth: u64) -> Option<(str, u64)> {
+    let b: [u8] = text
+    let run = count_run(b, start, delim)
+    let use_run = if run >= 2u64 { 2u64 } else { 1u64 }
+    if start + use_run >= b.len() {
+        return .None
+    }
+    let next = b[start + use_run]
+    if is_space_byte(next) {
+        return .None
+    }
+    if delim == 95u8 && start > 0u64 && is_word_byte(b[start - 1u64]) {
+        return .None
+    }
+    let tag = if delim == 42u8 { "strong" } else { "em" }
+    let close = find_emph_close(b, start + use_run, delim, use_run)?
+    let inner = text[start + use_run..close].clone()
+    if inner == "" {
+        return .None
+    }
+    let rendered = render_inline(inner.clone(), refs.clone(), depth + 1u64)
+    if use_run == 2u64 {
+        .Some(("<${tag}><${tag}>${rendered}</${tag}></${tag}>", close + use_run))
+    } else {
+        .Some(("<${tag}>${rendered}</${tag}>", close + use_run))
+    }
+}
+
+priv fn find_emph_close(b: [u8], from: u64, delim: u8, use_run: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < b.len() {
+        if b[i] == 92u8 {
+            i += 2u64
+            continue
+        }
+        if b[i] == delim {
+            let r = count_run(b, i, delim)
+            let prev_ok = i > from && !is_space_byte(b[i - 1u64])
+            let next_ok = delim != 95u8 || i + r >= b.len() || !is_word_byte(b[i + r])
+            if r >= use_run && prev_ok && next_ok {
+                return .Some(i)
+            }
+            i += r
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn simple_delim_span(text: str, start: u64, delim: u8, refs: Map<str, str>, depth: u64) -> Option<(str, u64)> {
+    let b: [u8] = text
+    if start + 1u64 >= b.len() {
+        return .None
+    }
+    let close_rel = find_byte_from(b, start + 1u64, delim) ?? return .None
+    let close = start + 1u64 + close_rel
+    if close == start + 1u64 {
+        return .None
+    }
+    let inner = text[start + 1u64..close].clone()
+    if inner.starts_with(" ") || inner.ends_with(" ") {
+        return .None
+    }
+    let tag = if delim == 126u8 { "sub" } else { "sup" }
+    .Some(("<${tag}>${render_inline(inner.clone(), refs.clone(), depth + 1u64)}</${tag}>", close + 1u64))
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}

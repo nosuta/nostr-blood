@@ -113,20 +113,40 @@ then transport, then the long tail of NIPs, web last.
 
 ## Phase 5 — Remaining NIPs (port in this order)
 
-- [ ] nip05 (DNS fetch), nip11 (relay info), nip42 (challenge/response
-      helpers), nip65 (outbox routing), nip10/14/22/23/27/31/40/52/53/54/
-      57/70/73/92/94 (small pure helpers + `md` package where Go used
-      gomarkdown/bluemonday — sanitization behavior needs review).
-- [ ] nip29 (group metadata), nip34 (git events; gitdiff dependency is
-      thin here), nip45 (count), nip52/53/54 (calendar/classified/wiki).
-- [ ] nip46: bunker client + static-key signer + NIP-46 RPC liveness
-      (port `../nostr/nip46` tests; vectors include tag-length guards).
-- [ ] nip77 negentropy (varint encode/decode guards, Abort semantics).
+- [x] nip05 (well-known fetch over http.Client; identifier parse/validate
+      pure helpers), nip11 (relay info document parse + fetch), nip42
+      (challenge/response helpers incl. validate_auth_event), nip65 (relay
+      list parse), nip10/14/22/27/31/40/57/70/73/92/94 (small pure
+      helpers; nip73 ExternalPointer joins the root `Pointer` enum).
+      nip23 uses the Blood `md` package (GFM, heading ids, raw HTML
+      escaped) plus a targeted sanitizer scanner — deviations from
+      gomarkdown+bluemonday: no target="_blank", raw-HTML video embeds
+      are escaped rather than allowed (documented in nip23.blood).
+- [x] nip29 (group metadata/admins/members/roles/livekit events +
+      moderation actions prepare/apply), nip34 (repository/state events;
+      patch parsing is a gitdiff subset: file headers + email header),
+      nip45 (HyperLogLog sketch + filter/event offsets), nip52/53/54
+      (calendar/live-event parse + tag serialization with Go quirks
+      replicated and commented; nip54 identifier normalization on the
+      restricted NFKC tables, article HTML is a documented djot subset).
+- [x] nip46: static-key signer (connect/get_public_key/sign_event/
+      nip44+nip04 crypt/ping/switch_relays, duplicate suppression,
+      nostrconnect URI handling + generation) and a poll-driven bunker
+      client over the transport Pool (RPC liveness via ping). The Go
+      `Signer` interface and AuthorizeRequest hook are not ported
+      (concrete signer type instead); `switch_relays` is implemented
+      correctly here where Go discards the result (documented).
+- [x] nip77 negentropy (varint encode/decode guards incl. overflow,
+      Abort semantics, vector storage with accumulator fingerprints,
+      NEG-* envelopes, pool-driven sync returning want/send id sets).
 - [ ] nip61 (nuts user wallets) and nip60 (Cashu wallet via gonuts):
-      **defer or split** — needs blind-signature point ops beyond the
-      current shim; decide when Phase 3 ECDH lands.
-- [ ] nipb0 blossom: I/O-free BUD-02/11 types/helpers only (HTTP client
-      stays frontend-side, as in the Go fork).
+      **deferred** (decision: the blind-signature point ops are now
+      reachable via public tweak/combine APIs, but the mint protocol,
+      token formats and wallet state machine are a separate workstream
+      best done after Phase 7 interop, possibly in its own package).
+- [x] nipb0 blossom: I/O-free BUD-02 types (BlobDescriptor JSON,
+      upload URL, extension table) and BUD-11 auth event/header helpers
+      only (HTTP client stays frontend-side, as in the Go fork).
 
 ## Phase 6 — Web (JS host)
 

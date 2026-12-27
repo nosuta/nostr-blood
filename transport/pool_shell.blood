@@ -519,3 +519,9 @@ priv fn consume_pool(move pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys
         c.abort()
     } }
 }
+
+/// Send a raw text frame to a connected relay (for non-event protocols
+/// such as NIP-77 NEG-* messages).
+pub fn Pool.send_raw(mut pool: Pool, url: str, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    pool.send_text_to(url.clone(), text.clone(), 10000u64)
+}

@@ -1,0 +1,111 @@
+// NIP-94 file metadata. Ported from ../nostr/nip94/nip94.go, including
+// its quirks: parsing never sets M, Thumb or Content, and a "thumb" tag
+// lands in Image.
+namespace nostr.nip94
+
+/// File metadata from a kind-1063 event's tags.
+@derive(Eq)
+pub struct FileMetadata {
+    pub magnet: str,
+    pub dim: str,
+    pub size: str,
+    pub summary: str,
+    pub image: str,
+    pub url: str,
+    pub m: str,
+    pub x: str,
+    pub ox: str,
+    pub torrent_info_hash: str,
+    pub blurhash: str,
+    pub thumb: str,
+    pub content: str,
+}
+
+pub fn FileMetadata.new() -> FileMetadata {
+    FileMetadata {
+        magnet: "",
+        dim: "",
+        size: "",
+        summary: "",
+        image: "",
+        url: "",
+        m: "",
+        x: "",
+        ox: "",
+        torrent_info_hash: "",
+        blurhash: "",
+        thumb: "",
+        content: "",
+    }
+}
+
+pub fn parse_file_metadata(event: nostr.Event) -> FileMetadata {
+    let fm = FileMetadata.new()
+    for tag in event.tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        match tag.items[0].clone() {
+            "url" => { fm.url = tag.items[1].clone() },
+            "x" => { fm.x = tag.items[1].clone() },
+            "ox" => { fm.ox = tag.items[1].clone() },
+            "size" => { fm.size = tag.items[1].clone() },
+            "dim" => { fm.dim = tag.items[1].clone() },
+            "magnet" => { fm.magnet = tag.items[1].clone() },
+            "i" => { fm.torrent_info_hash = tag.items[1].clone() },
+            "blurhash" => { fm.blurhash = tag.items[1].clone() },
+            "thumb" => { fm.image = tag.items[1].clone() },
+            "summary" => { fm.summary = tag.items[1].clone() },
+            _ => {},
+        }
+    }
+    fm
+}
+
+pub fn FileMetadata.is_video(fm: FileMetadata) -> bool {
+    mime_top(fm.m.clone()) == "video"
+}
+
+pub fn FileMetadata.is_image(fm: FileMetadata) -> bool {
+    mime_top(fm.m.clone()) == "image"
+}
+
+priv fn mime_top(m: str) -> str {
+    match find_byte_str(m.clone(), 47u8) {
+        .Some(i) => m[0..i].clone(),
+        .None => m,
+    }
+}
+
+priv fn find_byte_str(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let at = std.bytes.find_byte(b, 0u64, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+pub fn FileMetadata.display_image(fm: FileMetadata) -> str {
+    if fm.image != "" {
+        fm.image.clone()
+    } else if fm.is_image() {
+        fm.url.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn FileMetadata.to_tags(fm: FileMetadata) -> nostr.Tags {
+    let items: Vec<nostr.Tag> = []
+    if fm.url != "" { items.push(nostr.Tag { items: ["url", fm.url.clone()] }) }
+    if fm.m != "" { items.push(nostr.Tag { items: ["m", fm.m.clone()] }) }
+    if fm.x != "" { items.push(nostr.Tag { items: ["x", fm.x.clone()] }) }
+    if fm.ox != "" { items.push(nostr.Tag { items: ["ox", fm.ox.clone()] }) }
+    if fm.size != "" { items.push(nostr.Tag { items: ["size", fm.size.clone()] }) }
+    if fm.dim != "" { items.push(nostr.Tag { items: ["dim", fm.dim.clone()] }) }
+    if fm.magnet != "" { items.push(nostr.Tag { items: ["magnet", fm.magnet.clone()] }) }
+    if fm.torrent_info_hash != "" { items.push(nostr.Tag { items: ["i", fm.torrent_info_hash.clone()] }) }
+    if fm.blurhash != "" { items.push(nostr.Tag { items: ["blurhash", fm.blurhash.clone()] }) }
+    if fm.thumb != "" { items.push(nostr.Tag { items: ["thumb", fm.thumb.clone()] }) }
+    if fm.image != "" { items.push(nostr.Tag { items: ["image", fm.image.clone()] }) }
+    if fm.summary != "" { items.push(nostr.Tag { items: ["summary", fm.summary.clone()] }) }
+    nostr.Tags { items }
+}

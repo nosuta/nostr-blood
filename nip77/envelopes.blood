@@ -1,0 +1,122 @@
+// NIP-77 NEG-* message envelopes. Ported from ../nostr/nip77/envelopes.go.
+namespace nostr.nip77
+
+/// A parsed NEG-* relay message.
+@derive(Eq)
+pub enum NegEnvelope {
+    Open { subscription_id: str, filter: nostr.Filter, message: str },
+    Msg { subscription_id: str, message: str },
+    Close { subscription_id: str },
+    Error { subscription_id: str, reason: str },
+}
+
+/// Parse a NEG-* message (Go `ParseNegMessage`): None on any failure.
+pub fn parse_neg_message(message: str) -> Option<NegEnvelope> {
+    let b: [u8] = message
+    let first_comma = find_byte_str(message.clone(), 44u8) ?? return .None
+    if first_comma < 3u64 {
+        return .None
+    }
+    let label = message[2u64..first_comma - 1u64].clone()
+    let p = std.json.Pull.new(message.clone())
+    try {
+        p.enter_array()?
+        let first = p.next_elem_kind()?
+        if first is .None {
+            return .None
+        }
+        if p.peek_kind()? is .Str {
+            let _label2 = p.read_str()?
+        } else {
+            return .None
+        }
+        match label.clone() {
+            "NEG-OPEN" => {
+                let sub = elem_str(mut p)?
+                let raw_filter = elem_raw(mut p)?
+                let filter = nostr.Filter.from_json(raw_filter)?
+                let msg = elem_str(mut p)?
+                if has_more(mut p)? {
+                    return .None
+                }
+                .Some(NegEnvelope.Open { subscription_id: sub, filter, message: msg })
+            }
+            "NEG-MSG" => {
+                let sub = elem_str(mut p)?
+                let msg = elem_str(mut p)?
+                .Some(NegEnvelope.Msg { subscription_id: sub, message: msg })
+            }
+            "NEG-CLOSE" => {
+                let sub = elem_str(mut p)?
+                .Some(NegEnvelope.Close { subscription_id: sub })
+            }
+            "NEG-ERR" => {
+                let sub = elem_str(mut p)?
+                let reason = elem_str(mut p)?
+                .Some(NegEnvelope.Error { subscription_id: sub, reason })
+            }
+            _ => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn has_more(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    let e = p.next_elem_kind()?
+    e is .Some(_)
+}
+
+priv fn elem_str(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    let e = p.next_elem_kind()?
+    if e is .None {
+        return ""
+    }
+    if p.peek_kind()? is .Str {
+        p.read_str()?
+    } else {
+        p.skip_value()?
+        ""
+    }
+}
+
+priv fn elem_raw(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    let e = p.next_elem_kind()?
+    if e is .None {
+        return ""
+    }
+    let raw = p.read_raw()?
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn find_byte_str(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let at = std.bytes.find_byte(b, 0u64, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+/// Serialize a NEG envelope exactly as Go does (ids/messages are inserted
+/// raw; they are hex/base64 by construction).
+pub fn NegEnvelope.to_json(env: NegEnvelope) -> str {
+    match env {
+        .Open { subscription_id, filter, message } => {
+            let out = "[\"NEG-OPEN\",\"${subscription_id}\","
+            out.push(filter.to_json())
+            out.push(",\"${message}\"]")
+            out
+        }
+        .Msg { subscription_id, message } => "[\"NEG-MSG\",\"${subscription_id}\",\"${message}\"]",
+        .Close { subscription_id } => "[\"NEG-CLOSE\",\"${subscription_id}\"]",
+        .Error { subscription_id, reason } => "[\"NEG-ERR\",\"${subscription_id}\",\"${reason}\"]",
+    }
+}
+
+pub fn NegEnvelope.label(env: NegEnvelope) -> str {
+    match env {
+        .Open { .. } => "NEG-OPEN",
+        .Msg { .. } => "NEG-MSG",
+        .Close { .. } => "NEG-CLOSE",
+        .Error { .. } => "NEG-ERR",
+    }
+}

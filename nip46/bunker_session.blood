@@ -1,0 +1,61 @@
+// NIP-46 bunker sessions: encrypted request parsing (with duplicate
+// suppression) and response making. Ported from
+// ../nostr/nip46/bunker_session.go.
+namespace nostr.nip46
+
+/// A signer session with one client (Go `Session`).
+pub struct Session {
+    pub public_key: nostr.PubKey,
+    pub conversation_key: [u8; 32],
+    duplicates: Vec<str>,
+    serial: u64,
+}
+
+pub fn Session.new(public_key: nostr.PubKey, conversation_key: [u8; 32]) -> Session {
+    Session { public_key, conversation_key, duplicates: ["", "", "", "", "", ""], serial: 0u64 }
+}
+
+/// Decrypt and parse a request event (Go `ParseRequest`, including the
+/// 6-slot duplicate suppression ring).
+pub fn Session.parse_request(mut session: Session, event: nostr.Event) -> nostr.nip46.Request fails { nostr.nip46.Nip46Error } {
+    let plain = try { nostr.nip44.decrypt(event.content.clone(), session.conversation_key)? } catch {
+        nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding | nostr.nip44.Nip44Error.KeyDerivation => fail nostr.nip46.Nip46Error.DecryptFailed,
+    }
+    let (req, ok) = nostr.nip46.request_from_json_lenient(plain.clone())
+    for seen in session.duplicates {
+        if seen == req.id {
+            fail nostr.nip46.Nip46Error.AlreadyHandled
+        }
+    }
+    let slot = session.serial % 6u64
+    session.duplicates[slot] = req.id.clone()
+    session.serial += 1u64
+    if !ok {
+        fail nostr.nip46.Nip46Error.InvalidJson
+    }
+    req
+}
+
+/// Build the encrypted response event (Go `MakeResponse`): an error
+/// string produces an error response, else a non-empty result is carried.
+pub fn Session.make_response(session: Session, id: str, requester: nostr.PubKey, result: str, error_str: Option<str>, created_at: nostr.Timestamp) -> (nostr.nip46.Response, nostr.Event) needs { std.sys.Random } fails { nostr.nip46.Nip46Error, std.os.Errno } {
+    let resp = nostr.nip46.Response { id: id.clone(), error: "", result: "" }
+    match error_str {
+        .Some(e) => { resp.error = e.clone() },
+        .None => {
+            if result != "" {
+                resp.result = result.clone()
+            }
+        }
+    }
+    let ciphertext = try { nostr.nip44.encrypt(resp.to_json(), session.conversation_key, .None)? } catch {
+        nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding | nostr.nip44.Nip44Error.KeyDerivation => fail nostr.nip46.Nip46Error.DecryptFailed,
+        _ => ?,
+    }
+    let evt = nostr.Event.new()
+    evt.content = ciphertext
+    evt.created_at = created_at
+    evt.kind = nostr.KindNostrConnect
+    evt.tags = nostr.Tags { items: [nostr.Tag { items: ["p", requester.hex()] }] }
+    (resp, evt)
+}

@@ -1,0 +1,12 @@
+// NIP-14 subject tag helper. Ported from ../nostr/nip14/subject.go.
+namespace nostr.nip14
+
+/// The first "subject" tag value, or "".
+pub fn get_subject(tags: nostr.Tags) -> str {
+    for tag in tags.items {
+        if tag.items.len() >= 2u64 && tag.items[0] == "subject" {
+            return tag.items[1].clone()
+        }
+    }
+    ""
+}

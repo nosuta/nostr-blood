@@ -1,0 +1,77 @@
+namespace nostr.nip52
+
+test "parse time-based calendar event" {
+    provide { nostr.Shim } {
+        let pk = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        let evt = nostr.Event {
+            kind: nostr.KindTimeCalendarEvent,
+            tags: nostr.Tags {
+                items: [
+                    nostr.Tag { items: ["d", "launch"] },
+                    nostr.Tag { items: ["title", "Launch Party"] },
+                    nostr.Tag { items: ["start", "1893456000"] },
+                    nostr.Tag { items: ["end", "1893460000"] },
+                    nostr.Tag { items: ["location", "Berlin"] },
+                    nostr.Tag { items: ["p", pk, "wss://r.com", "speaker"] },
+                    nostr.Tag { items: ["t", "nostr"] },
+                ],
+            },
+            ..nostr.Event.new()
+        }
+        let parsed = parse_calendar_event(evt)
+        assert parsed.identifier == "launch"
+        assert parsed.title == "Launch Party"
+        assert parsed.start.secs == 1893456000i64
+        assert parsed.has_start
+        assert parsed.end.secs == 1893460000i64
+        assert parsed.locations == ["Berlin"]
+        assert parsed.participants[0].role == "speaker"
+        let tags = parsed.to_tags()
+        assert tags.items[2].items == ["start", "1893456000"]
+        assert tags.items[3].items == ["end", "1893460000"]
+    }
+}
+
+test "parse date-based calendar event" {
+    provide { nostr.Shim } {
+        let evt = nostr.Event {
+            kind: nostr.KindDateCalendarEvent,
+            tags: nostr.Tags {
+                items: [
+                    nostr.Tag { items: ["d", "conf"] },
+                    nostr.Tag { items: ["title", "Conf"] },
+                    nostr.Tag { items: ["start", "2030-01-15"] },
+                ],
+            },
+            ..nostr.Event.new()
+        }
+        let parsed = parse_calendar_event(evt)
+        assert parsed.has_start
+        assert format_date(parsed.start) == "2030-01-15"
+        let tags = parsed.to_tags()
+        assert tags.items[2].items == ["start", "2030-01-15"]
+        assert !parsed.has_end
+    }
+}
+
+test "to_tags image quirk uses title" {
+    let calev = CalendarEvent {
+        kind: nostr.KindTimeCalendarEvent,
+        identifier: "x",
+        title: "My Title",
+        image: "https://example.com/i.png",
+        start: nostr.Timestamp { secs: 100i64 },
+        has_start: true,
+        end: nostr.Timestamp { secs: 0i64 },
+        has_end: false,
+        locations: [],
+        geohashes: [],
+        participants: [],
+        references: [],
+        hashtags: [],
+        start_tzid: "",
+        end_tzid: "",
+    }
+    let tags = calev.to_tags()
+    assert tags.items[2].items == ["image", "My Title"]
+}

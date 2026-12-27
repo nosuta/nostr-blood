@@ -1,0 +1,190 @@
+// NIP-52 calendar events. Ported from ../nostr/nip52/, including its
+// quirks (the "image" tag is written from the title field).
+namespace nostr.nip52
+
+/// The date format for date-based calendar events ("2006-01-02").
+pub const DATE_FORMAT: str = "2006-01-02"
+
+/// One calendar participant.
+@derive(Eq)
+pub struct Participant {
+    pub pubkey: nostr.PubKey,
+    pub relay: str,
+    pub role: str,
+}
+
+/// A parsed kind-31922 (date) / 31923 (time) calendar event.
+@derive(Eq)
+pub struct CalendarEvent {
+    pub kind: nostr.Kind,
+    pub identifier: str,
+    pub title: str,
+    pub image: str,
+    pub start: nostr.Timestamp,
+    pub has_start: bool,
+    pub end: nostr.Timestamp,
+    pub has_end: bool,
+    pub locations: Vec<str>,
+    pub geohashes: Vec<str>,
+    pub participants: Vec<Participant>,
+    pub references: Vec<str>,
+    pub hashtags: Vec<str>,
+    pub start_tzid: str,
+    pub end_tzid: str,
+}
+
+pub fn parse_calendar_event(event: nostr.Event) -> CalendarEvent needs { nostr.Shim } {
+    let calev = CalendarEvent {
+        kind: event.kind,
+        identifier: "",
+        title: "",
+        image: "",
+        start: nostr.Timestamp { secs: 0i64 },
+        has_start: false,
+        end: nostr.Timestamp { secs: 0i64 },
+        has_end: false,
+        locations: [],
+        geohashes: [],
+        participants: [],
+        references: [],
+        hashtags: [],
+        start_tzid: "",
+        end_tzid: "",
+    }
+    let time_based = event.kind == nostr.KindTimeCalendarEvent
+    let date_based = event.kind == nostr.KindDateCalendarEvent
+    for tag in event.tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        match tag.items[0].clone() {
+            "d" => { calev.identifier = tag.items[1].clone() },
+            "title" => { calev.title = tag.items[1].clone() },
+            "image" => { calev.image = tag.items[1].clone() },
+            "start" => {
+                match parse_when(tag.items[1].clone(), time_based, date_based) {
+                    .Some(ts) => {
+                        calev.start = ts
+                        calev.has_start = true
+                    }
+                    .None => {},
+                }
+            }
+            "end" => {
+                match parse_when(tag.items[1].clone(), time_based, date_based) {
+                    .Some(ts) => {
+                        calev.end = ts
+                        calev.has_end = true
+                    }
+                    .None => {},
+                }
+            }
+            "location" => { calev.locations.push(tag.items[1].clone()) },
+            "g" => { calev.geohashes.push(tag.items[1].clone()) },
+            "p" => {
+                let pk_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(tag.items[1].clone())?) } catch {
+                    std.Malformed { .. } => .None,
+                }
+                if pk_opt is .Some(pk) {
+                    let part = Participant { pubkey: pk, relay: "", role: "" }
+                    if tag.items.len() > 2u64 {
+                        part.relay = tag.items[2].clone()
+                        if tag.items.len() > 3u64 {
+                            part.role = tag.items[3].clone()
+                        }
+                    }
+                    calev.participants.push(part)
+                }
+            }
+            "r" => { calev.references.push(tag.items[1].clone()) },
+            "t" => { calev.hashtags.push(tag.items[1].clone()) },
+            "start_tzid" => { calev.start_tzid = tag.items[1].clone() },
+            "end_tzid" => { calev.end_tzid = tag.items[1].clone() },
+            _ => {},
+        }
+    }
+    calev
+}
+
+priv fn parse_when(v: str, time_based: bool, date_based: bool) -> Option<nostr.Timestamp> {
+    if time_based {
+        return try { .Some(nostr.Timestamp { secs: std.num.parse_i64(v)? }) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    if date_based {
+        return parse_date(v.clone())
+    }
+    .None
+}
+
+priv fn parse_date(v: str) -> Option<nostr.Timestamp> {
+    let parts = v.split("-")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let year = parse_i64_or(parts[0].clone()) ?? return .None
+    let month = parse_i64_or(parts[1].clone()) ?? return .None
+    let day = parse_i64_or(parts[2].clone()) ?? return .None
+    let month_t = std.time.Month.check(month.to_u8()) ?? return .None
+    let day_t = std.time.Day.check(day.to_u8()) ?? return .None
+    let date = try { std.time.date(year.to_i32(), month_t, day_t)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let days = std.time.days_from_civil(date)
+    .Some(nostr.Timestamp { secs: days * 86400i64 })
+}
+
+priv fn parse_i64_or(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Format a date stamp as YYYY-MM-DD (Go DateFormat).
+pub fn format_date(ts: nostr.Timestamp) -> str {
+    std.time.format_civil(std.time.utc(ts.to_std_time()), "%Y-%m-%d")
+}
+
+priv const ZERO_TIME_UNIX: i64 = -62135596800i64
+
+/// Serialize to tags (Go `ToHashtags`, including the image/title quirk).
+pub fn CalendarEvent.to_tags(calev: CalendarEvent) -> nostr.Tags {
+    let items: Vec<nostr.Tag> = []
+    items.push(nostr.Tag { items: ["d", calev.identifier.clone()] })
+    items.push(nostr.Tag { items: ["title", calev.title.clone()] })
+    if calev.image != "" {
+        items.push(nostr.Tag { items: ["image", calev.title.clone()] })
+    }
+    if calev.kind == nostr.KindTimeCalendarEvent {
+        let start_secs = if calev.has_start { calev.start.secs } else { ZERO_TIME_UNIX }
+        items.push(nostr.Tag { items: ["start", "${start_secs}"] })
+        if calev.has_end {
+            items.push(nostr.Tag { items: ["end", "${calev.end.secs}"] })
+        }
+    } else if calev.kind == nostr.KindDateCalendarEvent {
+        let start_secs = if calev.has_start { calev.start.secs } else { ZERO_TIME_UNIX }
+        items.push(nostr.Tag { items: ["start", format_date(nostr.Timestamp { secs: start_secs })] })
+        if calev.has_end {
+            items.push(nostr.Tag { items: ["end", format_date(calev.end)] })
+        }
+    }
+    for loc in calev.locations {
+        items.push(nostr.Tag { items: ["location", loc.clone()] })
+    }
+    for g in calev.geohashes {
+        items.push(nostr.Tag { items: ["g", g.clone()] })
+    }
+    for part in calev.participants {
+        items.push(nostr.Tag { items: ["p", part.pubkey.hex(), part.relay.clone(), part.role.clone()] })
+    }
+    for r in calev.references {
+        items.push(nostr.Tag { items: ["r", r.clone()] })
+    }
+    for t in calev.hashtags {
+        items.push(nostr.Tag { items: ["t", t.clone()] })
+    }
+    nostr.Tags { items }
+}

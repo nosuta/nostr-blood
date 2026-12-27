@@ -1,0 +1,26 @@
+namespace nostr.nip57
+
+test "get amount from zap" {
+    let direct = nostr.Event {
+        kind: nostr.KindZap,
+        tags: nostr.Tags { items: [nostr.Tag { items: ["amount", "21000"] }] },
+        ..nostr.Event.new()
+    }
+    assert get_amount_from_zap(direct) == 21000u64
+    let embedded = nostr.Event {
+        tags: nostr.Tags { items: [nostr.Tag { items: ["amount", "5000"] }] },
+        ..nostr.Event.new()
+    }
+    let receipt = nostr.Event {
+        kind: nostr.KindZap,
+        tags: nostr.Tags { items: [nostr.Tag { items: ["description", embedded.to_json()] }] },
+        ..nostr.Event.new()
+    }
+    assert get_amount_from_zap(receipt) == 5000u64
+    let bad_tag = nostr.Event {
+        tags: nostr.Tags { items: [nostr.Tag { items: ["amount", "lots"] }] },
+        ..nostr.Event.new()
+    }
+    assert get_amount_from_zap(bad_tag) == 0u64
+    assert get_amount_from_zap(nostr.Event.new()) == 0u64
+}

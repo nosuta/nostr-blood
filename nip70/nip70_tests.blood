@@ -1,0 +1,28 @@
+namespace nostr.nip70
+
+test "protected tags" {
+    let evt = nostr.Event {
+        tags: nostr.Tags { items: [nostr.Tag { items: ["-"] }] },
+        ..nostr.Event.new()
+    }
+    assert is_protected(evt)
+    assert !is_protected(nostr.Event.new())
+    let repost = nostr.Event {
+        kind: nostr.KindRepost,
+        content: "{\"kind\":6,\"tags\":[[\"-\"],[\"e\",\"abc\"]]}",
+        ..nostr.Event.new()
+    }
+    assert has_embedded_protected(repost)
+    let plain = nostr.Event {
+        kind: nostr.KindRepost,
+        content: "{\"kind\":6,\"tags\":[[\"e\",\"abc\"]]}",
+        ..nostr.Event.new()
+    }
+    assert !has_embedded_protected(plain)
+    let not_repost = nostr.Event {
+        kind: nostr.KindTextNote,
+        content: "{\"kind\":6,\"tags\":[[\"-\"]]}",
+        ..nostr.Event.new()
+    }
+    assert !has_embedded_protected(not_repost)
+}

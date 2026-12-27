@@ -1,0 +1,60 @@
+// HyperLogLog + NIP-45 offset helpers, from ../nostr/nip45/.
+namespace nostr.nip45
+
+test "hll add and count" {
+    let hll = nostr.nip45.hyperloglog.new(8i64) ?? nostr.nip45.hyperloglog.HyperLogLog { offset: 0i64, registers: [] }
+    assert hll.count() == 0u64
+    let pk1 = nostr.PubKey.must_from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+    hll.add(pk1.bytes)
+    let c1 = hll.count()
+    assert c1 == 1u64
+    hll.add(pk1.bytes)
+    assert hll.count() == 1u64
+    let pk2 = nostr.PubKey.must_from_hex("e9142f724955c5854de36324dab0434f97b15ec6b33464d56ebe491e3f559d1b")
+    hll.add(pk2.bytes)
+    assert hll.count() == 2u64
+    assert nostr.nip45.hyperloglog.new(25i64) is .None
+    assert nostr.nip45.hyperloglog.new_with_registers([1u8], 0i64) is .None
+}
+
+test "hll merge" {
+    let a = nostr.nip45.hyperloglog.new(0i64) ?? nostr.nip45.hyperloglog.HyperLogLog { offset: 0i64, registers: [] }
+    let b = nostr.nip45.hyperloglog.new(0i64) ?? nostr.nip45.hyperloglog.HyperLogLog { offset: 0i64, registers: [] }
+    a.add(nostr.PubKey.must_from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").bytes)
+    b.add(nostr.PubKey.must_from_hex("e9142f724955c5854de36324dab0434f97b15ec6b33464d56ebe491e3f559d1b").bytes)
+    a.merge(b)
+    assert a.count() == 2u64
+}
+
+test "offset for filter" {
+    let pk_hex = "00000000000000000000000000000000a0000000000000000000000000000000"
+    let f = nostr.Filter {
+        kinds: .Some([nostr.KindFollowList]),
+        tags: .Some(nostr.TagMap { entries: make_map("p", pk_hex) }),
+        ..nostr.Filter.new()
+    }
+    assert hyperloglog_pubkey_offset_for_filter(f) == 18i64
+    let bad = nostr.Filter { kinds: .Some([nostr.KindTextNote]), tags: .Some(nostr.TagMap { entries: make_map("p", pk_hex) }), ..nostr.Filter.new() }
+    assert hyperloglog_pubkey_offset_for_filter(bad) == -1i64
+    let multi = nostr.Filter.new()
+    assert hyperloglog_pubkey_offset_for_filter(multi) == -1i64
+}
+
+priv fn make_map(k: str, v: str) -> Map<str, Vec<str>> {
+    let m: Map<str, Vec<str>> = Map.new()
+    m.insert(k.clone(), [v.clone()])
+    m
+}
+
+test "offsets for event" {
+    let p1 = "0000000000000000000000000000000010000000000000000000000000000000"
+    let evt = nostr.Event {
+        kind: nostr.KindFollowList,
+        tags: nostr.Tags { items: [nostr.Tag { items: ["p", p1.clone()] }, nostr.Tag { items: ["p", "nothex"] }] },
+        ..nostr.Event.new()
+    }
+    let pairs = hyperloglog_pubkey_offsets_for_event(evt)
+    assert pairs.len() == 1u64
+    assert pairs[0].0 == p1
+    assert pairs[0].1 == 9i64
+}

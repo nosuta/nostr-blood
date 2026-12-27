@@ -1,0 +1,282 @@
+// NIP-46 remote signing: RPC types and bunker URI parsing. Ported from
+// ../nostr/nip46/nip46.go (the Signer interface becomes the concrete
+// StaticKeySigner/BunkerClient pair in this package).
+namespace nostr.nip46
+
+/// NIP-46 failures.
+pub enum Nip46Error {
+    InvalidJson,
+    InvalidBunkerUrl,
+    Nip05Unsupported,
+    ConversationKey,
+    DecryptFailed,
+    AlreadyHandled,
+    WrongKind { got: u16 },
+    UnknownMethod { method: str },
+    SignFailed,
+    InvalidResponse,
+    RemoteError { error: str },
+    Unreachable,
+    Timeout,
+    InvalidSignature,
+}
+
+/// A NIP-46 RPC request (Go `Request`).
+@derive(Eq)
+pub struct Request {
+    pub id: str,
+    pub method: str,
+    pub params: Vec<str>,
+}
+
+/// A NIP-46 RPC response (Go `Response`): error/result omitted when empty.
+@derive(Eq)
+pub struct Response {
+    pub id: str,
+    pub error: str,
+    pub result: str,
+}
+
+pub fn Request.to_json(req: Request) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    nostr.escape_json_marshal_string(mut out, req.id)
+    out.push_str(",\"method\":")
+    nostr.escape_json_marshal_string(mut out, req.method.clone())
+    out.push_str(",\"params\":[")
+    let first = true
+    for p in req.params {
+        if first {
+            first = false
+        } else {
+            out.push_byte(44u8)
+        }
+        nostr.escape_json_marshal_string(mut out, p.clone())
+    }
+    out.push_str("]}")
+    bytes_str(out)
+}
+
+pub fn Response.to_json(resp: Response) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    nostr.escape_json_marshal_string(mut out, resp.id.clone())
+    if resp.error != "" {
+        out.push_str(",\"error\":")
+        nostr.escape_json_marshal_string(mut out, resp.error.clone())
+    }
+    if resp.result != "" {
+        out.push_str(",\"result\":")
+        nostr.escape_json_marshal_string(mut out, resp.result.clone())
+    }
+    out.push_byte(125u8)
+    bytes_str(out)
+}
+
+priv fn bytes_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+/// Lenient request parse returning (request, ok): mirrors Go's
+/// json.Unmarshal into Request for duplicate detection in sessions
+/// (fields that fail to decode leave zero values, ok=false).
+pub fn request_from_json_lenient(text: str) -> (Request, bool) {
+    let p = std.json.Pull.new(text.clone())
+    let req = Request { id: "", method: "", params: [] }
+    let ok = try { parse_request_pull(mut p, mut req)?; true } catch {
+        std.json.Bad { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    (req, ok)
+}
+
+priv fn parse_request_pull(mut p: std.json.Pull, mut req: Request) -> () fails { std.json.Bad, std.Malformed } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return
+    }
+    p.enter_object()?
+    loop {
+        let key = p.next_field_key()?
+        if key is .Some(raw) {
+            let k = std.json.key_str(raw)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                continue
+            }
+            match k {
+                "id" => { req.id = opt_str(mut p)? },
+                "method" => { req.method = opt_str(mut p)? },
+                "params" => { req.params = str_array_strict(mut p)? },
+                _ => { p.skip_value()? },
+            }
+        } else {
+            break
+        }
+    }
+}
+
+/// Strict response parse (Go client-side json.Unmarshal into Response).
+pub fn response_from_json(text: str) -> Response fails { Nip46Error } {
+    let p = std.json.Pull.new(text.clone())
+    let resp = Response { id: "", error: "", result: "" }
+    try { parse_response_pull(mut p, mut resp)? } catch {
+        std.json.Bad { .. } => fail Nip46Error.InvalidJson,
+        std.Malformed { .. } => fail Nip46Error.InvalidJson,
+    }
+    resp
+}
+
+priv fn parse_response_pull(mut p: std.json.Pull, mut resp: Response) -> () fails { std.json.Bad, std.Malformed } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return
+    }
+    p.enter_object()?
+    loop {
+        let key = p.next_field_key()?
+        if key is .Some(raw) {
+            let k = std.json.key_str(raw)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                continue
+            }
+            match k {
+                "id" => { resp.id = opt_str(mut p)? },
+                "error" => { resp.error = opt_str(mut p)? },
+                "result" => { resp.result = opt_str(mut p)? },
+                _ => { p.skip_value()? },
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn opt_str(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if p.peek_kind()? is .Str {
+        p.read_str()?
+    } else {
+        p.skip_value()?
+        ""
+    }
+}
+
+priv fn str_array_strict(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if p.peek_kind()? is .Array {
+        p.enter_array()?
+        loop {
+            let e = p.next_elem_kind()?
+            if e is .Some(_) {
+                if p.peek_kind()? is .Str {
+                    out.push(p.read_str()?)
+                } else {
+                    // Go []string unmarshal fails on non-string elements.
+                    fail std.json.Bad { at: 0u64, expected: "string", found: std.json.Token.Number }
+                }
+            } else {
+                break
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    out
+}
+
+/// The parts of a bunker:// or nostrconnect:// URI.
+pub struct ParsedUri {
+    pub host_hex: str,
+    pub relays: Vec<str>,
+    pub secret: str,
+    pub perms: str,
+    pub name: str,
+    pub url: str,
+    pub image: str,
+}
+
+priv fn parse_scheme_uri(uri: str, scheme: str) -> Option<ParsedUri> {
+    let prefix = "${scheme}://"
+    if !uri.starts_with(prefix.clone()) {
+        return .None
+    }
+    let rest = uri[prefix.len()..].clone()
+    let qmark = find_byte_str(rest.clone(), 63u8) ?? rest.len()
+    let hash = find_byte_str(rest.clone(), 35u8) ?? rest.len()
+    let host_end = if qmark < hash { qmark } else { hash }
+    let host_hex = rest[0..host_end].clone()
+    let query = if qmark < rest.len() && qmark == host_end { rest[qmark + 1u64..].clone() } else { "" }
+    let query_end = find_byte_str(query.clone(), 35u8) ?? query.len()
+    let query = query[0..query_end].clone()
+    let parsed = ParsedUri { host_hex, relays: [], secret: "", perms: "", name: "", url: "", image: "" }
+    for pair in query.split("&") {
+        if pair == "" {
+            continue
+        }
+        let eq = find_byte_str(pair.clone(), 61u8) ?? pair.len()
+        let key = percent_decode(pair[0..eq].clone())
+        let value = if eq < pair.len() { percent_decode(pair[eq + 1u64..].clone()) } else { "" }
+        match key.clone() {
+            "relay" => { parsed.relays.push(value) },
+            "secret" => { parsed.secret = value },
+            "perms" => { parsed.perms = value },
+            "name" => { parsed.name = value },
+            "url" => { parsed.url = value },
+            "image" => { parsed.image = value },
+            _ => {},
+        }
+    }
+    .Some(parsed)
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out = ""
+    let spaced = s.replace("+", " ")
+    try { std.enc.push_percent_decode(mut out, spaced.clone())? } catch {
+        std.Malformed { .. } => {}
+    }
+    out
+}
+
+priv fn find_byte_str(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let at = std.bytes.find_byte(b, 0u64, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+/// Whether the input is a valid bunker:// URL (Go `IsValidBunkerURL`):
+/// bunker scheme, host is a valid pubkey, and the query contains relay=.
+pub fn is_valid_bunker_url(input: str) -> bool needs { nostr.Shim } {
+    let parsed = parse_scheme_uri(input.clone(), "bunker") ?? return false
+    if parsed.relays.is_empty() {
+        return false
+    }
+    try { nostr.PubKey.from_hex_checked(parsed.host_hex.clone())?; true } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+/// Parse a bunker:// URL (Go client-side parsing; NIP-05 inputs are not
+/// resolved here — use nip05.fetch to resolve them first).
+pub fn parse_bunker_uri(uri: str) -> ParsedUri fails { Nip46Error } {
+    match parse_scheme_uri(uri.clone(), "bunker") {
+        .Some(p) => {
+            if p.relays.is_empty() {
+                let _ = p
+            }
+            p
+        }
+        .None => fail Nip46Error.InvalidBunkerUrl,
+    }
+}
+
+/// Parse a nostrconnect:// URI.
+pub fn parse_nostrconnect_uri(uri: str) -> ParsedUri fails { Nip46Error } {
+    match parse_scheme_uri(uri.clone(), "nostrconnect") {
+        .Some(p) => p,
+        .None => fail Nip46Error.InvalidBunkerUrl,
+    }
+}

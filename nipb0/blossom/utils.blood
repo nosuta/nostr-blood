@@ -1,0 +1,33 @@
+// Blossom misc helpers. Ported from ../nostr/nipb0/blossom/utils.go
+// (the mime-database fallback is a small built-in table, not the
+// OS mime.types database Go consults).
+namespace nostr.nipb0.blossom
+
+/// The file extension (with dot) for a MIME type, or "" when unknown.
+pub fn get_extension(mimetype: str) -> str {
+    if mimetype == "" {
+        return ""
+    }
+    match mimetype.clone() {
+        "image/jpeg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/png" => ".png",
+        "image/webp" => ".webp",
+        "video/mp4" => ".mp4",
+        "application/vnd.android.package-archive" => ".apk",
+        "video/quicktime" => ".mov",
+        "application/vnd.sqlite3" => "sqlite3",
+        "text/markdown" => "md",
+        "audio/midi" => "midi",
+        "audio/x-aiff" => "aiff",
+        "text/plain" => ".txt",
+        "text/html" => ".html",
+        "application/json" => ".json",
+        "application/pdf" => ".pdf",
+        "audio/mpeg" => ".mp3",
+        "video/webm" => ".webm",
+        "image/avif" => ".avif",
+        "image/svg+xml" => ".svg",
+        _ => "",
+    }
+}

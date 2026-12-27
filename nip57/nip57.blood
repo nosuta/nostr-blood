@@ -1,0 +1,38 @@
+// NIP-57 zap amounts. Ported from ../nostr/nip57/nip57.go.
+namespace nostr.nip57
+
+/// The zap amount in millisatoshis: the receipt's "amount" tag if it
+/// parses, else the embedded zap request's "amount" tag, else 0.
+pub fn get_amount_from_zap(event: nostr.Event) -> u64 {
+    if event.tags.find("amount") is .Some(tag) {
+        match parse_amount(tag.items[1].clone()) {
+            .Some(amt) => return amt,
+            .None => {},
+        }
+    }
+    if event.tags.find("description") is .Some(desc) {
+        if event_from_json(desc.items[1].clone()) is .Some(embedded) {
+            if embedded.tags.find("amount") is .Some(tag2) {
+                match parse_amount(tag2.items[1].clone()) {
+                    .Some(amt2) => return amt2,
+                    .None => {},
+                }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn parse_amount(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn event_from_json(text: str) -> Option<nostr.Event> {
+    try { .Some(nostr.Event.from_json(text)?) } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}

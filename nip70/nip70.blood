@@ -1,0 +1,33 @@
+// NIP-70 protected events. Ported from ../nostr/nip70/nip70.go.
+namespace nostr.nip70
+
+/// Whether the event carries a sole `["-"]` protected tag.
+pub fn is_protected(event: nostr.Event) -> bool {
+    for tag in event.tags.items {
+        if tag.items.len() == 1u64 && tag.items[0] == "-" {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a repost (kind 6/16) embeds a protected tag in its content JSON
+/// (Go `HasEmbeddedProtected`, substring search).
+pub fn has_embedded_protected(event: nostr.Event) -> bool {
+    if event.kind != nostr.KindRepost && event.kind.v != 16u16 {
+        return false
+    }
+    let tidx = find_sub(event.content, "\"tags\":[")
+    let eidx = find_sub(event.content, "]]")
+    let pidx = find_sub(event.content, "[\"-\"]")
+    match (tidx, eidx, pidx) {
+        (.Some(t), .Some(e), .Some(p)) => p > t && p < e,
+        _ => false,
+    }
+}
+
+priv fn find_sub(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}

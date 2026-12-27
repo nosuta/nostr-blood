@@ -1,0 +1,280 @@
+// NIP-23 long-form markdown to HTML. Ported from ../nostr/nip23/markdown.go:
+// the Blood `md` package (GFM flavor, heading ids, raw HTML escaped like
+// Go's SkipHTML renderer) plus a bluemonday-style sanitizer pass.
+//
+// Deviations from Go: links do not get target="_blank" (md has no such
+// option), and sanitization is a targeted scanner (script/style/iframe/
+// object/embed/form/input elements, on* attributes, and javascript:/
+// vbscript:/data:text/html URLs) rather than bluemonday's full UGC policy.
+// Raw HTML in the source is escaped by md (unsafe_html: false), so
+// Go-allowed raw <video>/<source> embeds do not render — they show as text.
+namespace nostr.nip23
+
+/// Render markdown to sanitized HTML (Go `MarkdownToHTML`).
+pub fn markdown_to_html(md_text: str) -> str {
+    let nbsp = std.text.from_utf8_lossy([0xC2u8, 0xA0u8])
+    let with_spaces = md_text.replace(nbsp, " ")
+    let opts = md.Options { flavor: md.Flavor.Gfm, unsafe_html: false, heading_ids: true }
+    let html = md.to_html_with(with_spaces, opts)
+    sanitize_xss(html)
+}
+
+/// Remove dangerous elements/attributes/URL schemes from rendered HTML.
+pub fn sanitize_xss(html: str) -> str {
+    let no_bad_elements = strip_bad_elements(html)
+    strip_bad_attrs_and_urls(no_bad_elements)
+}
+
+priv fn strip_bad_elements(html: str) -> str {
+    let bad: Vec<str> = ["script", "style", "iframe", "object", "embed", "form", "input", "link", "meta", "base"]
+    let out = html.clone()
+    for tag in bad {
+        out = remove_element(out.clone(), tag.clone())
+    }
+    out
+}
+
+priv fn remove_element(html: str, tag: str) -> str {
+    let out = html.clone()
+    loop {
+        let open = find_tag_open(out.clone(), tag.clone()) ?? break
+        let close_seq = "</${tag}>"
+        match find_substr_from(out.clone(), close_seq.clone(), open) {
+            .Some(close_rel) => {
+                let close_end = open + close_rel + close_seq.len()
+                out = "${out[0..open]}${out[close_end..]}"
+            }
+            .None => {
+                // Unclosed element: drop from the open tag to the end of its tag.
+                let gt = find_byte_from_str(out.clone(), open, 62u8) ?? break
+                out = "${out[0..open]}${out[gt + 1u64..]}"
+            }
+        }
+    }
+    out
+}
+
+priv fn find_tag_open(html: str, tag: str) -> Option<u64> {
+    let lower = lower_ascii(html.clone())
+    let needle = "<${tag}"
+    let lb: [u8] = lower
+    let nb: [u8] = needle.clone()
+    let i: u64 = 0u64
+    while i + nb.len() <= lb.len() {
+        let matched = true
+        for k in 0..nb.len() {
+            if lb[i + k] != nb[k] {
+                matched = false
+            }
+        }
+        if matched {
+            let next_idx = i + nb.len()
+            if next_idx >= lb.len() {
+                return .Some(i)
+            }
+            let c = lb[next_idx]
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 47u8 || c == 62u8 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn strip_bad_attrs_and_urls(html: str) -> str {
+    let b: [u8] = html
+    let out = ""
+    let lower = lower_ascii(html.clone())
+    let lb: [u8] = lower
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 60u8 {
+            // Copy the whole tag, filtering attributes.
+            let gt_rel = match find_byte_from(b, i, 62u8) {
+                .Some(r) => r,
+                .None => {
+                    out.push(html[i..].clone())
+                    break
+                }
+            }
+            let gt = i + gt_rel
+            out.push(sanitize_tag(html[i..gt + 1u64].clone()))
+            i = gt + 1u64
+            continue
+        }
+        let _ = lb
+        push_byte_str(mut out, b[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn sanitize_tag(tag: str) -> str {
+    // Drop on* attributes and dangerous URL schemes in href/src.
+    let out = ""
+    let b: [u8] = tag
+    let i: u64 = 0u64
+    while i < b.len() {
+        if is_attr_start(b, i) {
+            let (name_end, eq_pos) = scan_attr_name(b, i)
+            if eq_pos < b.len() && b[eq_pos] == 61u8 {
+                let name = lower_ascii(tag[i..name_end].clone())
+                let (value, value_end) = scan_attr_value(b, eq_pos + 1u64)
+                let is_handler = name.starts_with("on")
+                let is_url_attr = name == "href" || name == "src" || name == "xlink:href" || name == "action" || name == "formaction"
+                if is_handler || (is_url_attr && is_dangerous_url(value.clone())) {
+                    i = value_end
+                    continue
+                }
+            }
+        }
+        push_byte_str(mut out, b[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_attr_start(b: [u8], i: u64) -> bool {
+    if i == 0u64 {
+        return true
+    }
+    let prev = b[i - 1u64]
+    !(is_word_byte(prev) || prev == 45u8)
+}
+
+priv fn scan_attr_name(b: [u8], from: u64) -> (u64, u64) {
+    let i: u64 = from
+    while i < b.len() && (is_word_byte(b[i]) || b[i] == 45u8 || b[i] == 58u8) {
+        i += 1u64
+    }
+    let name_end = i
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    (name_end, i)
+}
+
+priv fn scan_attr_value(b: [u8], from: u64) -> (str, u64) {
+    let i: u64 = from
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    if i < b.len() && (b[i] == 34u8 || b[i] == 39u8) {
+        let quote = b[i]
+        let start = i + 1u64
+        i += 1u64
+        while i < b.len() && b[i] != quote {
+            i += 1u64
+        }
+        let end = i
+        if i < b.len() {
+            i += 1u64
+        }
+        return (bytes_str_of(b, start, end), i)
+    }
+    let start = i
+    while i < b.len() && b[i] != 32u8 && b[i] != 9u8 && b[i] != 62u8 {
+        i += 1u64
+    }
+    (bytes_str_of(b, start, i), i)
+}
+
+priv fn bytes_str_of(b: [u8], a: u64, z: u64) -> str {
+    std.text.from_utf8_lossy(b[a..z])
+}
+
+priv fn is_dangerous_url(v: str) -> bool {
+    let cleaned = ""
+    for cp in v.chars() {
+        let c: u32 = cp
+        if c > 32u32 {
+            push_cp_str(mut cleaned, c)
+        }
+    }
+    let lower = lower_ascii(cleaned.clone())
+    lower.starts_with("javascript:") || lower.starts_with("vbscript:") || lower.starts_with("data:text/html")
+}
+
+priv fn push_cp_str(mut out: str, cp: u32) {
+    let b = std.bytes.Bytes.new()
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte(((cp & 0x3Fu32) | 0x80u32).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((((cp >> 6u32) & 0x3Fu32) | 0x80u32).to_u8())
+        b.push_byte(((cp & 0x3Fu32) | 0x80u32).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((((cp >> 12u32) & 0x3Fu32) | 0x80u32).to_u8())
+        b.push_byte((((cp >> 6u32) & 0x3Fu32) | 0x80u32).to_u8())
+        b.push_byte(((cp & 0x3Fu32) | 0x80u32).to_u8())
+    }
+    out.push(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()),
+    }
+}
+
+priv fn find_substr_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let b: [u8] = s
+    let nb: [u8] = needle
+    let i: u64 = from
+    while i + nb.len() <= b.len() {
+        let matched = true
+        for k in 0..nb.len() {
+            if b[i + k] != nb[k] {
+                matched = false
+            }
+        }
+        if matched {
+            return .Some(i - from)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_byte_from_str(s: str, from: u64, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    if from >= b.len() {
+        return .None
+    }
+    let at = std.bytes.find_byte(b, from, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+priv fn find_byte_from(b: [u8], from: u64, byte: u8) -> Option<u64> {
+    if from >= b.len() {
+        return .None
+    }
+    let at = std.bytes.find_byte(b, from, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at - from) }
+}
+
+priv fn push_byte_str(mut out: str, byte: u8) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(byte)
+    out.push(try { b.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    })
+}

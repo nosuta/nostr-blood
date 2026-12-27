@@ -1,0 +1,225 @@
+// NIP-27 content block parsing (text vs nostr: URIs vs URLs). Ported from
+// ../nostr/nip27/blocks.go including its scanning quirks.
+namespace nostr.nip27
+
+/// One block of content: plain text (pointer None) or a recognized
+/// nostr:/URL span whose text is the matched source.
+@derive(Eq)
+pub struct Block {
+    pub text: str,
+    pub start: u64,
+    pub pointer: Option<nostr.Pointer>,
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+/// First index >= `from` whose byte is not a word char, or len.
+priv fn end_of_word_run(b: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < b.len() {
+        if !is_word_byte(b[i]) {
+            return i
+        }
+        i += 1u64
+    }
+    b.len()
+}
+
+/// The Go noURLCharacter regex search: first position matching
+/// `[^\w/] |[^\w/]$|$|,| ` within b[from..], or len.
+priv fn url_end(b: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < b.len() {
+        let c = b[i]
+        if c == 10u8 {
+            return i
+        }
+        if c == 44u8 || c == 32u8 {
+            return i
+        }
+        if !is_word_byte(c) && c != 47u8 {
+            if i + 1u64 >= b.len() {
+                return i
+            }
+            if b[i + 1u64] == 32u8 {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    b.len()
+}
+
+priv fn has_host_dot(url: str) -> bool {
+    let b: [u8] = url
+    let sep = find_substr(url.clone(), "://") ?? return false
+    let rest = url[sep + 3u64..].clone()
+    let rb: [u8] = rest
+    let end: u64 = rb.len()
+    let i: u64 = 0u64
+    while i < rb.len() {
+        let c = rb[i]
+        if (c == 47u8 || c == 63u8 || c == 35u8) && i < end {
+            end = i
+        }
+        i += 1u64
+    }
+    let hostport = rest[0..end].clone()
+    let at = last_byte(hostport.clone(), 64u8) ?? 0u64
+    let host = if at > 0u64 { hostport[at + 1u64..].clone() } else { hostport }
+    let colon = find_byte_str(host.clone(), 58u8) ?? host.len()
+    let hostname = host[0..colon].clone()
+    find_byte_str(hostname.clone(), 46u8) is .Some(_)
+}
+
+priv fn find_substr(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn find_byte_str(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let at = std.bytes.find_byte(b, 0u64, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+priv fn last_byte(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let i: u64 = b.len()
+    while i > 0u64 {
+        if b[i - 1u64] == byte {
+            return .Some(i - 1u64)
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+/// Split content into text and pointer blocks (Go `Parse`).
+pub fn parse(content: str) -> Vec<Block> {
+    let b: [u8] = content
+    let max = b.len()
+    let blocks: Vec<Block> = []
+    let index: u64 = 0u64
+    let prev: u64 = 0u64
+    while index < max {
+        let colon_rel = match find_byte_from(b, index, 58u8) {
+            .Some(r) => r,
+            .None => break,
+        }
+        let u = index + colon_rel
+        if u >= 5u64 && slice_eq(b, u - 5u64, u, "nostr") && u + 60u64 < max {
+            let end = end_of_word_run(b, u + 60u64)
+            let decoded: Option<(str, nostr.nip19.Decoded)> = try { .Some(nostr.nip19.decode(content[u + 1u64..end])?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            match decoded {
+                .Some((prefix, value)) => {
+                    let pointer: Option<nostr.Pointer> = match (prefix.clone(), value) {
+                        ("npub", .Npub(pk)) => .Some(nostr.Pointer.Profile(nostr.ProfilePointer { pubkey: pk, relays: [] })),
+                        (_, .Nprofile(pp)) => .Some(nostr.Pointer.Profile(pp)),
+                        (_, .Nevent(ep)) => .Some(nostr.Pointer.Event(ep)),
+                        (_, .Naddr(ep)) => .Some(nostr.Pointer.Entity(ep)),
+                        _ => .None,
+                    }
+                    match pointer {
+                        .Some(p) => {
+                            if prev != u - 5u64 {
+                                blocks.push(Block { text: content[prev..u - 5u64].clone(), start: prev, pointer: .None })
+                            }
+                            blocks.push(Block { text: content[u - 5u64..end].clone(), start: u - 5u64, pointer: .Some(p) })
+                            index = end
+                            prev = index
+                            continue
+                        }
+                        .None => {
+                            index = end + 1u64
+                            continue
+                        }
+                    }
+                }
+                .None => {
+                    index = u + 1u64
+                    continue
+                }
+            }
+        } else if u + 4u64 < max && is_http_scheme(b, u) {
+            let prefix_len: u64 = if b[u - 1u64] == 115u8 { 5u64 } else { 4u64 }
+            let end = url_end(b, u + 4u64)
+            let url_text = content[u - prefix_len..end].clone()
+            if !has_host_dot(url_text) {
+                index = end + 1u64
+                continue
+            }
+            if prev != u - prefix_len {
+                blocks.push(Block { text: content[prev..u - prefix_len].clone(), start: prev, pointer: .None })
+            }
+            blocks.push(Block {
+                text: url_text.clone(),
+                start: u - prefix_len,
+                pointer: .Some(nostr.Pointer.External(nostr.nip73.ExternalPointer { thing: url_text })),
+            })
+            index = end
+            prev = index
+            continue
+        } else if u + 4u64 < max && is_ws_scheme(b, u) {
+            let prefix_len: u64 = if b[u - 2u64] == 115u8 { 3u64 } else { 2u64 }
+            let end = url_end(b, u + 4u64)
+            let url_text = content[u - prefix_len..end].clone()
+            if !has_host_dot(url_text) {
+                index = end + 1u64
+                continue
+            }
+            if prev != u - prefix_len {
+                blocks.push(Block { text: content[prev..u - prefix_len].clone(), start: prev, pointer: .None })
+            }
+            blocks.push(Block {
+                text: url_text.clone(),
+                start: u - prefix_len,
+                pointer: .Some(nostr.Pointer.External(nostr.nip73.ExternalPointer { thing: url_text })),
+            })
+            index = end
+            prev = index
+            continue
+        } else {
+            index = u + 1u64
+            continue
+        }
+    }
+    if prev != max {
+        blocks.push(Block { text: content[prev..max].clone(), start: prev, pointer: .None })
+    }
+    blocks
+}
+
+priv fn find_byte_from(b: [u8], from: u64, byte: u8) -> Option<u64> {
+    if from >= b.len() {
+        return .None
+    }
+    let at = std.bytes.find_byte(b, from, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at - from) }
+}
+
+priv fn slice_eq(b: [u8], a: u64, z: u64, want: str) -> bool {
+    let wb: [u8] = want
+    if z - a != wb.len() {
+        return false
+    }
+    for i in 0..wb.len() {
+        if b[a + i] != wb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_http_scheme(b: [u8], u: u64) -> bool {
+    (u >= 5u64 && slice_eq(b, u - 5u64, u, "https")) || (u >= 4u64 && slice_eq(b, u - 4u64, u, "http"))
+}
+
+priv fn is_ws_scheme(b: [u8], u: u64) -> bool {
+    (u >= 3u64 && slice_eq(b, u - 3u64, u, "wss")) || (u >= 2u64 && slice_eq(b, u - 2u64, u, "ws"))
+}

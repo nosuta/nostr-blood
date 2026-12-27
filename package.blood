@@ -6,6 +6,7 @@ Package {
     // workspace run unpinned.
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "md", source: .Blood }
     ]
     ffi: Ffi {
         symbols: ["shim_pubkey", "shim_pubkey_parse", "shim_pubkey_compressed", "shim_ecdh", "shim_privkey_tweak_add", "shim_schnorr_sign", "shim_schnorr_verify", "spike_check"]

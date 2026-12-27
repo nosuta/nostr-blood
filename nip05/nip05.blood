@@ -1,0 +1,259 @@
+// NIP-05 identifiers and the .well-known/nostr.json document. Ported from
+// ../nostr/nip05/nip05.go.
+namespace nostr.nip05
+
+/// NIP-05 failures.
+@derive(Eq, Copy)
+pub enum Nip05Error {
+    InvalidIdentifier,
+    FetchFailed,
+    InvalidJson,
+    NotFound,
+}
+
+/// The parsed .well-known/nostr.json document.
+@derive(Eq)
+pub struct WellKnownResponse {
+    pub names: Map<str, nostr.PubKey>,
+    pub relays: Map<nostr.PubKey, Vec<str>>,
+    pub nip46: Map<nostr.PubKey, Vec<str>>,
+}
+
+pub fn WellKnownResponse.new() -> WellKnownResponse {
+    WellKnownResponse { names: Map.new(), relays: Map.new(), nip46: Map.new() }
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+priv fn valid_name_part(s: str) -> bool {
+    if s == "" {
+        return false
+    }
+    let b: [u8] = s
+    for c in b {
+        if !(is_word_byte(c) || c == 46u8 || c == 43u8 || c == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_domain(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() < 2u64 {
+        return false
+    }
+    for part in parts {
+        if part == "" {
+            return false
+        }
+        let b: [u8] = part
+        for c in b {
+            if !(is_word_byte(c) || c == 45u8) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether the input matches the NIP-05 identifier shape (Go regex).
+pub fn is_valid_identifier(input: str) -> bool {
+    parse_parts(input) is .Some(_)
+}
+
+priv fn parse_parts(fullname: str) -> Option<(str, str)> {
+    let b: [u8] = fullname
+    let at_count: u64 = 0u64
+    let at: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == 64u8 {
+            at_count += 1u64
+            at = i
+        }
+    }
+    if at_count > 1u64 {
+        return .None
+    }
+    if at_count == 1u64 {
+        let name = fullname[0..at].clone()
+        let domain = fullname[at + 1u64..].clone()
+        if !valid_name_part(name.clone()) || !valid_domain(domain.clone()) {
+            return .None
+        }
+        .Some((name, domain))
+    } else {
+        if !valid_domain(fullname.clone()) {
+            return .None
+        }
+        .Some(("_", fullname.clone()))
+    }
+}
+
+/// Parse "name@domain" (a bare domain yields name "_").
+pub fn parse_identifier(fullname: str) -> (str, str) fails { Nip05Error } {
+    match parse_parts(fullname) {
+        .Some(pair) => pair,
+        .None => fail Nip05Error.InvalidIdentifier,
+    }
+}
+
+/// Strip a leading "_@" (Go `NormalizeIdentifier`).
+pub fn normalize_identifier(fullname: str) -> str {
+    if fullname.starts_with("_@") {
+        fullname[2u64..].clone()
+    } else {
+        fullname.clone()
+    }
+}
+
+/// The well-known URL for an address (Go `IdentifierToURL`; parts after
+/// the second "@" are ignored, as in Go).
+pub fn identifier_to_url(address: str) -> str {
+    let parts = address.split("@")
+    if parts.len() == 1u64 {
+        "https://${parts[0]}/.well-known/nostr.json?name=_"
+    } else {
+        "https://${parts[1]}/.well-known/nostr.json?name=${parts[0]}"
+    }
+}
+
+/// Parse a .well-known/nostr.json document (invalid pubkeys are skipped,
+/// matching the Go decoder's tolerance).
+pub fn parse_well_known(text: str) -> WellKnownResponse needs { nostr.Shim } fails { Nip05Error } {
+    let resp = WellKnownResponse.new()
+    let p = std.json.Pull.new(text)
+    try { parse_well_known_pull(mut p, mut resp)? } catch {
+        std.json.Bad { .. } => fail Nip05Error.InvalidJson,
+        std.Malformed { .. } => fail Nip05Error.InvalidJson,
+    }
+    resp
+}
+
+priv fn parse_well_known_pull(mut p: std.json.Pull, mut resp: WellKnownResponse) -> () needs { nostr.Shim } fails { std.json.Bad, std.Malformed } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return
+    }
+    p.enter_object()?
+    loop {
+        let key = p.next_field_key()?
+        if key is .Some(raw) {
+            let k = std.json.key_str(raw)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                continue
+            }
+            match k {
+                "names" => {
+                    let m = pubkey_str_map_pull(mut p)?
+                    resp.names = m
+                }
+                "relays" => {
+                    let m = pubkey_relays_map_pull(mut p)?
+                    resp.relays = m
+                }
+                "nip46" => {
+                    let m = pubkey_relays_map_pull(mut p)?
+                    resp.nip46 = m
+                }
+                _ => {
+                    p.skip_value()?
+                }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn pubkey_str_map_pull(mut p: std.json.Pull) -> Map<str, nostr.PubKey> needs { nostr.Shim } fails { std.json.Bad } {
+    let m: Map<str, nostr.PubKey> = Map.new()
+    p.enter_object()?
+    loop {
+        let key = p.next_field_key()?
+        if key is .Some(raw) {
+            let k = std.json.key_str(raw)?
+            if p.peek_kind()? is .Str {
+                let v = p.read_str()?
+                if pubkey_valid_hex(v.clone()) {
+                    m.insert(k, nostr.PubKey.must_from_hex(v.clone()))
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            break
+        }
+    }
+    m
+}
+
+priv fn pubkey_relays_map_pull(mut p: std.json.Pull) -> Map<nostr.PubKey, Vec<str>> needs { nostr.Shim } fails { std.json.Bad } {
+    let m: Map<nostr.PubKey, Vec<str>> = Map.new()
+    p.enter_object()?
+    loop {
+        let key = p.next_field_key()?
+        if key is .Some(raw) {
+            let k = std.json.key_str(raw)?
+            if p.peek_kind()? is .Array {
+                let relays = str_array_pull(mut p)?
+                if pubkey_valid_hex(k.clone()) {
+                    m.insert(nostr.PubKey.must_from_hex(k.clone()), relays)
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            break
+        }
+    }
+    m
+}
+
+priv fn pubkey_valid_hex(s: str) -> bool needs { nostr.Shim } {
+    try { nostr.PubKey.from_hex_checked(s.clone())?; true } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn str_array_pull(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    p.enter_array()?
+    loop {
+        let e = p.next_elem_kind()?
+        if e is .Some(_) {
+            if p.peek_kind()? is .Str {
+                out.push(p.read_str()?)
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Fetch the well-known document for an identifier over HTTPS (Go
+/// `Fetch`; redirects follow the Blood http client default policy,
+/// unlike Go's no-redirect client).
+pub fn fetch(fullname: str) -> (WellKnownResponse, str) needs { http.Client, nostr.Shim } fails { Nip05Error } {
+    let (name, domain) = parse_identifier(fullname)?
+    let url = "https://${domain}/.well-known/nostr.json?name=${name}"
+    let resp = try { http.Client.get(url)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail Nip05Error.FetchFailed,
+    }
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    (parse_well_known(text)?, name)
+}
+
+/// Resolve an identifier to a profile pointer (Go `QueryIdentifier`).
+pub fn query_identifier(fullname: str) -> nostr.ProfilePointer needs { http.Client, nostr.Shim } fails { Nip05Error } {
+    let (result, name) = fetch(fullname)?
+    let pk = result.names.get_cloned(name.clone()) ?? fail Nip05Error.NotFound
+    let relays = result.relays.get_cloned(pk) ?? []
+    nostr.ProfilePointer { pubkey: pk, relays }
+}

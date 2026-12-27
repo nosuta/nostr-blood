@@ -1,0 +1,105 @@
+// Blossom blob descriptors (BUD-02) and server URLs. Ported from
+// ../nostr/nipb0/blossom/types.go + urls.go (I/O-free subset only).
+namespace nostr.nipb0.blossom
+
+/// NIP-B0 failures.
+@derive(Eq, Copy)
+pub enum NipB0Error {
+    InvalidJson,
+}
+
+/// A BUD-02 blob descriptor.
+@derive(Eq)
+pub struct BlobDescriptor {
+    pub url: str,
+    pub sha256: str,
+    pub size: i64,
+    pub mime_type: str,
+    pub uploaded: nostr.Timestamp,
+}
+
+pub fn BlobDescriptor.string(bd: BlobDescriptor) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"url\":")
+    nostr.escape_json_marshal_string(mut out, bd.url.clone())
+    out.push_str(",\"sha256\":")
+    nostr.escape_json_marshal_string(mut out, bd.sha256.clone())
+    out.push_str(",\"size\":${bd.size}")
+    out.push_str(",\"type\":")
+    nostr.escape_json_marshal_string(mut out, bd.mime_type.clone())
+    out.push_str(",\"uploaded\":${bd.uploaded.secs}}")
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()),
+    }
+}
+
+/// Parse a blob descriptor from JSON.
+pub fn parse_blob_descriptor(text: str) -> BlobDescriptor fails { NipB0Error } {
+    let bd = BlobDescriptor { url: "", sha256: "", size: 0i64, mime_type: "", uploaded: nostr.Timestamp { secs: 0i64 } }
+    let p = std.json.Pull.new(text.clone())
+    try { parse_bd_pull(mut p, mut bd)? } catch {
+        std.json.Bad { .. } => fail NipB0Error.InvalidJson,
+        std.Malformed { .. } => fail NipB0Error.InvalidJson,
+    }
+    bd
+}
+
+priv fn parse_bd_pull(mut p: std.json.Pull, mut bd: BlobDescriptor) -> () fails { std.json.Bad, std.Malformed } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return
+    }
+    p.enter_object()?
+    loop {
+        let key = p.next_field_key()?
+        if key is .Some(raw) {
+            let k = std.json.key_str(raw)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                continue
+            }
+            match k {
+                "url" => { bd.url = opt_str(mut p)? },
+                "sha256" => { bd.sha256 = opt_str(mut p)? },
+                "type" => { bd.mime_type = opt_str(mut p)? },
+                "size" => { bd.size = opt_i64(mut p)? },
+                "uploaded" => { bd.uploaded = nostr.Timestamp { secs: opt_i64(mut p)? } },
+                _ => { p.skip_value()? },
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn opt_str(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if p.peek_kind()? is .Str {
+        p.read_str()?
+    } else {
+        p.skip_value()?
+        ""
+    }
+}
+
+priv fn opt_i64(mut p: std.json.Pull) -> i64 fails { std.json.Bad } {
+    if p.peek_kind()? is .Number {
+        try { p.read_i64()? } catch {
+            std.json.Bad { .. } => {
+                p.skip_value()?
+                0i64
+            }
+        }
+    } else {
+        p.skip_value()?
+        0i64
+    }
+}
+
+/// The BUD-02 upload endpoint for a server base URL (trailing slashes trimmed).
+pub fn upload_url(server: str) -> str {
+    let base = server.clone()
+    while base.ends_with("/") {
+        base = base[0..base.len() - 1u64].clone()
+    }
+    "${base}/upload"
+}

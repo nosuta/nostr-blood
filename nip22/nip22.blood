@@ -1,0 +1,48 @@
+// NIP-22 comment root/parent pointers (uppercase root tags, lowercase
+// parent tags). Ported from ../nostr/nip22/nip22.go; parse failures yield
+// zero pointers as in Go.
+namespace nostr.nip22
+
+/// The thread root: first E, A or I tag.
+pub fn get_thread_root(tags: nostr.Tags) -> Option<nostr.Pointer> needs { nostr.Shim } {
+    for tag in tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        match tag.items[0].clone() {
+            "E" => return .Some(nostr.Pointer.Event(event_pointer_or_zero(tag))),
+            "A" => return .Some(nostr.Pointer.Entity(entity_pointer_or_zero(tag))),
+            "I" => return .Some(nostr.Pointer.External(nostr.nip73.ExternalPointer { thing: tag.items[1].clone() })),
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// The immediate parent: first e, a or i tag.
+pub fn get_immediate_parent(tags: nostr.Tags) -> Option<nostr.Pointer> needs { nostr.Shim } {
+    for tag in tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        match tag.items[0].clone() {
+            "e" => return .Some(nostr.Pointer.Event(event_pointer_or_zero(tag))),
+            "a" => return .Some(nostr.Pointer.Entity(entity_pointer_or_zero(tag))),
+            "i" => return .Some(nostr.Pointer.External(nostr.nip73.ExternalPointer { thing: tag.items[1].clone() })),
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn event_pointer_or_zero(tag: nostr.Tag) -> nostr.EventPointer needs { nostr.Shim } {
+    try { nostr.event_pointer_from_tag(tag)? } catch {
+        std.Malformed { .. } => nostr.EventPointer.new(nostr.ZeroID),
+    }
+}
+
+priv fn entity_pointer_or_zero(tag: nostr.Tag) -> nostr.EntityPointer needs { nostr.Shim } {
+    try { nostr.entity_pointer_from_tag(tag)? } catch {
+        std.Malformed { .. } => nostr.EntityPointer { pubkey: nostr.ZeroPK, kind: nostr.ZeroKind, identifier: "", relays: [] },
+    }
+}

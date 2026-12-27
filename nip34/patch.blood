@@ -1,0 +1,198 @@
+// NIP-34 patches: repository pointer plus a minimal unified-diff parse.
+// Ported from ../nostr/nip34/patch.go (go-gitdiff subset: file headers
+// and the email-style patch header; hunks are counted, not decoded).
+namespace nostr.nip34
+
+/// One file in a diff.
+@derive(Eq)
+pub struct GitFile {
+    pub old_name: str,
+    pub new_name: str,
+    pub is_new: bool,
+    pub is_deleted: bool,
+    pub is_binary: bool,
+}
+
+/// The email-style patch header before the first diff.
+@derive(Eq)
+pub struct PatchHeader {
+    pub from_name: str,
+    pub from_email: str,
+    pub subject: str,
+    pub date: str,
+}
+
+/// A parsed kind-1617 patch.
+@derive(Eq)
+pub struct Patch {
+    pub event: nostr.Event,
+    pub repository: nostr.EntityPointer,
+    pub files: Vec<GitFile>,
+    pub header: Option<PatchHeader>,
+}
+
+pub fn parse_patch(event: nostr.Event) -> Patch needs { nostr.Shim } {
+    let patch = Patch {
+        event: event.clone(),
+        repository: nostr.EntityPointer { pubkey: nostr.ZeroPK, kind: nostr.KindRepositoryAnnouncement, identifier: "", relays: [] },
+        files: [],
+        header: .None,
+    }
+    for tag in event.tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        if tag.items[0] == "a" {
+            let spl = tag.items[1].split(":")
+            if spl.len() != 3u64 {
+                continue
+            }
+            if !nostr.is_valid_32byte_hex(spl[1]) {
+                continue
+            }
+            let pk_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(spl[1])?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            if pk_opt is .Some(pk) {
+                patch.repository.pubkey = pk
+            }
+            patch.repository.identifier = spl[2].clone()
+            if tag.items.len() >= 3u64 {
+                patch.repository.relays = [tag.items[2].clone()]
+            }
+        }
+    }
+    let (files, preamble) = parse_diff(event.content.clone())
+    patch.files = files
+    patch.header = parse_patch_header(preamble.clone())
+    patch
+}
+
+priv fn parse_patch_header(preamble: str) -> Option<PatchHeader> {
+    let header = PatchHeader { from_name: "", from_email: "", subject: "", date: "" }
+    let seen_any = false
+    for line in preamble.lines() {
+        if line.starts_with("From: ") {
+            let rest = line[6u64..].clone()
+            let lt = find_byte_str(rest.clone(), 60u8) ?? continue
+            let gt = find_byte_str(rest.clone(), 62u8) ?? continue
+            header.from_name = trim_space_str(rest[0..lt].clone())
+            header.from_email = rest[lt + 1u64..gt].clone()
+            seen_any = true
+        } else if line.starts_with("Subject: ") {
+            header.subject = trim_space_str(line[9u64..].clone())
+            seen_any = true
+        } else if line.starts_with("Date: ") {
+            header.date = trim_space_str(line[6u64..].clone())
+            seen_any = true
+        } else if line.starts_with(" ") && header.subject != "" {
+            header.subject = "${header.subject} ${trim_space_str(line.clone())}"
+        }
+    }
+    if seen_any {
+        .Some(header)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_diff(content: str) -> (Vec<GitFile>, str) {
+    let files: Vec<GitFile> = []
+    let preamble_lines: Vec<str> = []
+    let lines = content.lines()
+    let i: u64 = 0u64
+    let seen_diff = false
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with("diff --git ") {
+            seen_diff = true
+            let file = GitFile { old_name: "", new_name: "", is_new: false, is_deleted: false, is_binary: false }
+            let parts = line[11u64..].clone()
+            let split_at = find_substr(parts.clone(), " b/") ?? parts.len()
+            file.old_name = strip_ab(parts[0..split_at].clone())
+            file.new_name = strip_ab(parts[split_at + 1u64..].clone())
+            i += 1u64
+            while i < lines.len() && !lines[i].starts_with("diff --git ") {
+                let l = lines[i].clone()
+                if l.starts_with("new file mode") {
+                    file.is_new = true
+                } else if l.starts_with("deleted file mode") {
+                    file.is_deleted = true
+                } else if l.starts_with("Binary files ") {
+                    file.is_binary = true
+                } else if l.starts_with("--- a/") {
+                    file.old_name = l[6u64..].clone()
+                } else if l.starts_with("+++ b/") {
+                    file.new_name = l[6u64..].clone()
+                } else if l.starts_with("--- /dev/null") {
+                    file.is_new = true
+                    file.old_name = "/dev/null"
+                } else if l.starts_with("+++ /dev/null") {
+                    file.is_deleted = true
+                    file.new_name = "/dev/null"
+                }
+                i += 1u64
+            }
+            files.push(file)
+            continue
+        }
+        if !seen_diff {
+            preamble_lines.push(line.clone())
+        }
+        i += 1u64
+    }
+    (files, join_lines(preamble_lines))
+}
+
+priv fn strip_ab(s: str) -> str {
+    if s.starts_with("a/") || s.starts_with("b/") {
+        s[2u64..].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for l in lines {
+        if first {
+            first = false
+        } else {
+            out.push("\n")
+        }
+        out.push(l.clone())
+    }
+    out
+}
+
+priv fn trim_space_str(s: str) -> str {
+    let t = trim_start(s.clone())
+    let b: [u8] = t
+    let end = b.len()
+    while end > 0u64 && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    t[0..end].clone()
+}
+
+priv fn trim_start(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    s[i..].clone()
+}
+
+priv fn find_byte_str(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let at = std.bytes.find_byte(b, 0u64, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+priv fn find_substr(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}

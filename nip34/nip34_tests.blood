@@ -1,0 +1,80 @@
+namespace nostr.nip34
+
+test "repository round trip" {
+    provide { nostr.Shim } {
+        let evt = nostr.Event {
+            kind: nostr.KindRepositoryAnnouncement,
+            tags: nostr.Tags {
+                items: [
+                    nostr.Tag { items: ["d", "repo1"] },
+                    nostr.Tag { items: ["name", "My Repo"] },
+                    nostr.Tag { items: ["clone", "https://example.com/repo.git"] },
+                    nostr.Tag { items: ["maintainers", "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"] },
+                ],
+            },
+            ..nostr.Event.new()
+        }
+        let repo = parse_repository(evt)
+        assert repo.id == "repo1"
+        assert repo.name == "My Repo"
+        assert repo.clone == ["https://example.com/repo.git"]
+        assert repo.maintainers.len() == 1u64
+        let back = repo.to_event(nostr.Timestamp { secs: 1700000000i64 })
+        assert back.kind == nostr.KindRepositoryAnnouncement
+        assert back.tags.get_d() == "repo1"
+        if back.tags.find("clone") is .Some(tag) {
+            assert tag.items[1] == "https://example.com/repo.git"
+        } else {
+            assert false
+        }
+        assert repo.equals(parse_repository(back))
+    }
+}
+
+test "repository state round trip" {
+    let evt = nostr.Event {
+        kind: nostr.KindRepositoryState,
+        tags: nostr.Tags {
+            items: [
+                nostr.Tag { items: ["d", "repo1"] },
+                nostr.Tag { items: ["HEAD", "ref: refs/heads/main"] },
+                nostr.Tag { items: ["refs/heads/main", "abc123"] },
+                nostr.Tag { items: ["refs/tags/v1.0", "def456"] },
+            ],
+        },
+        ..nostr.Event.new()
+    }
+    let st = parse_repository_state(evt)
+    assert st.id == "repo1"
+    assert st.head == "main"
+    assert st.branches.get_cloned("main") == .Some("abc123")
+    assert st.tags.get_cloned("v1.0") == .Some("def456")
+    let back = st.to_event(nostr.Timestamp { secs: 1700000000i64 })
+    let st2 = parse_repository_state(back)
+    assert st2.head == "main"
+    assert st2.branches.get_cloned("main") == .Some("abc123")
+}
+
+test "patch parse" {
+    provide { nostr.Shim } {
+        let diff = "From: Alice <alice@example.com>\nSubject: Fix the thing\nDate: Mon, 1 Jan 2024 00:00:00 +0000\n\ndiff --git a/main.txt b/main.txt\n--- a/main.txt\n+++ b/main.txt\n@@ -1 +1 @@\n-old\n+new\n"
+        let evt = nostr.Event {
+            kind: nostr.Kind { v: 1617u16 },
+            content: diff,
+            tags: nostr.Tags { items: [nostr.Tag { items: ["a", "30617:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:repo1", "wss://r.com"] }] },
+            ..nostr.Event.new()
+        }
+        let patch = parse_patch(evt)
+        assert patch.repository.identifier == "repo1"
+        assert patch.repository.pubkey.hex() == "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        assert patch.files.len() == 1u64
+        assert patch.files[0].old_name == "main.txt"
+        assert patch.files[0].new_name == "main.txt"
+        if patch.header is .Some(h) {
+            assert h.from_email == "alice@example.com"
+            assert h.subject == "Fix the thing"
+        } else {
+            assert false
+        }
+    }
+}

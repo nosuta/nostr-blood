@@ -1,0 +1,22 @@
+// Ported semantics from ../nostr/nip65/nip65.go.
+namespace nostr.nip65
+
+test "parse relay list" {
+    let evt = nostr.Event {
+        kind: nostr.KindRelayListMetadata,
+        tags: nostr.Tags {
+            items: [
+                nostr.Tag { items: ["r", "wss://a.com"] },
+                nostr.Tag { items: ["r", "wss://b.com", "read"] },
+                nostr.Tag { items: ["r", "ws://c.com/", "write"] },
+                nostr.Tag { items: ["r", "not a url", "read"] },
+                nostr.Tag { items: ["r", "wss://d.com", "bogus"] },
+                nostr.Tag { items: ["x", "wss://ignored.com"] },
+            ],
+        },
+        ..nostr.Event.new()
+    }
+    let (reads, writes) = parse_relay_list(evt)
+    assert reads == ["wss://a.com", "wss://b.com"]
+    assert writes == ["wss://a.com", "ws://c.com"]
+}

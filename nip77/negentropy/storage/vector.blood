@@ -1,0 +1,170 @@
+// Sorted-vector negentropy storage. Ported from
+// ../nostr/nip77/negentropy/storage/vector/ (+ accumulator.go).
+namespace nostr.nip77.negentropy.storage.vector
+
+/// A sorted (timestamp, id) item store sealed before use.
+pub struct Vector {
+    items: Vec<nostr.nip77.negentropy.Item>,
+    sealed: bool,
+}
+
+pub fn Vector.new() -> Vector {
+    Vector { items: [], sealed: false }
+}
+
+pub fn Vector.insert(mut v: Vector, created_at: nostr.Timestamp, id: nostr.ID) {
+    v.items.push(nostr.nip77.negentropy.Item { timestamp: created_at, id })
+}
+
+pub fn Vector.size(v: Vector) -> i64 {
+    v.items.len().to_i64()
+}
+
+pub fn Vector.seal(mut v: Vector) {
+    assert !v.sealed
+    v.sealed = true
+    v.items.sort_by { a, b => item_compare(a, b) }
+}
+
+priv fn item_compare(a: nostr.nip77.negentropy.Item, b: nostr.nip77.negentropy.Item) -> std.Ordering {
+    if a.timestamp.secs != b.timestamp.secs {
+        return a.timestamp.secs.cmp(b.timestamp.secs)
+    }
+    std.bytes.cmp(a.id.bytes, b.id.bytes)
+}
+
+pub fn Vector.get_bound(v: Vector, idx: i64) -> nostr.nip77.negentropy.Bound {
+    if idx < v.items.len().to_i64() {
+        let item = v.items[idx.to_u64()]
+        let prefix: Vec<u8> = []
+        prefix.push_bytes(item.id.bytes)
+        nostr.nip77.negentropy.Bound { timestamp: item.timestamp, id_prefix: prefix }
+    } else {
+        nostr.nip77.negentropy.infinite_bound()
+    }
+}
+
+pub fn Vector.range_items(v: Vector, begin: i64, end: i64) -> Vec<nostr.nip77.negentropy.Item> {
+    let out: Vec<nostr.nip77.negentropy.Item> = []
+    let i: i64 = begin
+    while i < end {
+        out.push(v.items[i.to_u64()].clone())
+        i += 1i64
+    }
+    out
+}
+
+/// First index in [begin, end) whose item is >= bound (Go
+/// searchItemWithBound on the slice).
+pub fn Vector.find_lower_bound(v: Vector, begin: i64, end: i64, bound: nostr.nip77.negentropy.Bound) -> i64 {
+    let slice = v.items.slice(begin.to_u64(), end.to_u64())
+    begin + search_with_bound(slice.view_of(), bound)
+}
+
+priv fn search_with_bound(items: [nostr.nip77.negentropy.Item], bound: nostr.nip77.negentropy.Bound) -> i64 {
+    let i: i64 = 0i64
+    let j: i64 = items.len().to_i64()
+    while i < j {
+        let h = ((i + j) / 2i64)
+        let item = items[h.to_u64()]
+        let prefix_cmp = compare_prefix(item.id.bytes, bound.id_prefix.view_of())
+        if item.timestamp.secs < bound.timestamp.secs || (item.timestamp.secs == bound.timestamp.secs && prefix_cmp == -1i64) {
+            i = h + 1i64
+        } else {
+            j = h
+        }
+    }
+    i
+}
+
+priv fn compare_prefix(id: [u8; 32], prefix: [u8]) -> i64 {
+    // bytes.Compare(id, prefix): lexicographic, shorter-is-less on prefix.
+    let n = if prefix.len() < 32u64 { prefix.len() } else { 32u64 }
+    for i in 0..n {
+        if id[i] != prefix[i] {
+            return if id[i] < prefix[i] { -1i64 } else { 1i64 }
+        }
+    }
+    if 32u64 == prefix.len() {
+        0i64
+    } else if prefix.len() < 32u64 {
+        1i64
+    } else {
+        -1i64
+    }
+}
+
+/// Fingerprint of items[begin:end]: the 256-bit accumulator sum of the
+/// ids (little-endian u32 chunks with carry), hashed with the count
+/// varint appended, truncated to 16 bytes.
+pub fn Vector.fingerprint(v: Vector, begin: i64, end: i64) -> [u8; 16] {
+    let acc = Accumulator { buf: [0u8; 32] }
+    let i: i64 = begin
+    while i < end {
+        acc.add_bytes(v.items[i.to_u64()].id.bytes)
+        i += 1i64
+    }
+    acc.get_fingerprint((end - begin).to_u64())
+}
+
+priv struct Accumulator {
+    buf: [u8; 32]
+}
+
+priv fn Accumulator.add_bytes(mut acc: Accumulator, other: [u8; 32]) {
+    let carry: u32 = 0u32
+    for i in 0..8u64 {
+        let offset = i * 4u64
+        let orig = load32(acc.buf, offset)
+        let other_v = load32(other, offset)
+        let next = orig.wrapping_add(carry).wrapping_add(other_v)
+        let next_carry: u32 = if next < orig || next < other_v { 1u32 } else { 0u32 }
+        store32(mut acc.buf, offset, next)
+        carry = next_carry
+    }
+}
+
+priv fn Accumulator.get_fingerprint(acc: Accumulator, n: u64) -> [u8; 16] {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(acc.buf)
+    write_varint(mut input, n)
+    let hash: [u8; 32] = std.crypto.sha256(input.view_of())
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        out[i] = hash[i]
+    }
+    out
+}
+
+priv fn load32(b: [u8; 32], at: u64) -> u32 {
+    (b[at].to_u32()) | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn store32(mut b: [u8; 32], at: u64, v: u32) {
+    b[at] = (v & 0xffu32).to_u8()
+    b[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    b[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    b[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn write_varint(mut w: std.bytes.Bytes, n: u64) {
+    if n == 0u64 {
+        w.push_byte(0u8)
+        return
+    }
+    let groups: Vec<u8> = []
+    let v = n
+    while v != 0u64 {
+        groups.push((v & 0x7fu64).to_u8())
+        v = v >> 7u32
+    }
+    let idx = groups.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let byte = groups[idx]
+        if idx != 0u64 {
+            byte = byte | 0x80u8
+        }
+        w.push_byte(byte)
+    }
+}

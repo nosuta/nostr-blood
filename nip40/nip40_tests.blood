@@ -1,0 +1,12 @@
+namespace nostr.nip40
+
+test "get expiration" {
+    let tags = nostr.Tags { items: [nostr.Tag { items: ["expiration", "1893456000"] }] }
+    assert get_expiration(tags).secs == 1893456000i64
+    assert get_expiration(nostr.Tags { items: [] }).secs == -1i64
+    let bad = nostr.Tags { items: [nostr.Tag { items: ["expiration", "soon"] }] }
+    assert get_expiration(bad).secs == -1i64
+    assert is_expired(tags, nostr.Timestamp { secs: 1893456000i64 })
+    assert !is_expired(tags, nostr.Timestamp { secs: 1893455999i64 })
+    assert !is_expired(nostr.Tags { items: [] }, nostr.Timestamp { secs: 9999999999i64 })
+}

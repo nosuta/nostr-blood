@@ -1,0 +1,26 @@
+namespace nostr.nip92
+
+test "parse imeta tags" {
+    let tags = nostr.Tags {
+        items: [
+            nostr.Tag { items: ["imeta", "url https://example.com/a.jpg", "dim 800x600", "blurhash abc", "alt a cat"] },
+            nostr.Tag { items: ["imeta", "url https://example.com/b.jpg", "dim 100x200"] },
+            nostr.Tag { items: ["t", "ignored"] },
+        ],
+    }
+    let parsed = parse_tags(tags) ?? IMeta { entries: [] }
+    assert parsed.entries.len() == 2u64
+    assert parsed.entries[0].width == 800i64
+    assert parsed.entries[0].height == 600i64
+    assert parsed.entries[0].alt == "a cat"
+    if parsed.get("https://example.com/b.jpg") is .Some(e2) {
+        assert e2.height == 200i64
+    } else {
+        assert false
+    }
+    assert parsed.get("https://nope.example/x.jpg") is .None
+    // Malformed dim rejects the whole parse (Go semantics).
+    let bad = nostr.Tags { items: [nostr.Tag { items: ["imeta", "url https://x/y.jpg", "dim wide"] }] }
+    assert parse_tags(bad) is .None
+    assert parse_tags(nostr.Tags { items: [] }) is .None
+}

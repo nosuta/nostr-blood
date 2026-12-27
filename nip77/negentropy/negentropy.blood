@@ -1,0 +1,441 @@
+// Negentropy reconciliation protocol core (NIP-77), sans-I/O: the caller
+// shuttles hex messages via Start/Reconcile and drains the haves/havenots
+// queues. Ported from ../nostr/nip77/negentropy/.
+namespace nostr.nip77.negentropy
+
+/// Fingerprint size in bytes.
+pub const FINGERPRINT_SIZE: u64 = 16u64
+
+/// Wire protocol version byte.
+pub const PROTOCOL_VERSION: u8 = 0x61u8
+
+const BUCKETS: i64 = 16i64
+const MAX_TIMESTAMP: i64 = 9223372036854775807i64
+
+/// Range modes on the wire.
+@derive(Eq, Copy)
+pub enum Mode {
+    Skip,
+    Fingerprint,
+    IdList,
+}
+
+pub fn Mode.byte_value(m: Mode) -> u64 {
+    match m {
+        .Skip => 0u64,
+        .Fingerprint => 1u64,
+        .IdList => 2u64,
+    }
+}
+
+/// One stored item.
+@derive(Eq, Copy)
+pub struct Item {
+    pub timestamp: nostr.Timestamp,
+    pub id: nostr.ID,
+}
+
+/// A range bound: a timestamp plus an id prefix.
+@derive(Eq)
+pub struct Bound {
+    pub timestamp: nostr.Timestamp,
+    pub id_prefix: Vec<u8>,
+}
+
+pub fn infinite_bound() -> Bound {
+    Bound { timestamp: nostr.Timestamp { secs: MAX_TIMESTAMP }, id_prefix: [] }
+}
+
+/// Negentropy failures (Go errors as variants).
+pub enum Nip77Error {
+    InvalidFrameLimit,
+    InvalidHex,
+    UnsupportedVersion { got: u64 },
+    ReadFailed,
+    BoundTooLong { len: u64 },
+    UnexpectedMode { got: u64 },
+    IdsExceedMessage,
+    VarIntOverflow,
+    Aborted,
+    RemoteError { reason: str },
+    UnexpectedMessage,
+}
+
+/// A negentropy session over a sealed vector storage. The haves/havenots
+/// queues replace Go's channels (drained with take_haves/take_havenots);
+/// abort() reproduces the ErrAborted emit failure.
+pub struct Negentropy {
+    storage: nostr.nip77.negentropy.storage.vector.Vector,
+    frame_size_limit: i64,
+    is_client: bool,
+    initialized: bool,
+    up: bool,
+    down: bool,
+    last_ts_in: i64,
+    last_ts_out: i64,
+    haves: Vec<nostr.ID>,
+    havenots: Vec<nostr.ID>,
+    aborted: bool,
+}
+
+/// Create a session (Go `New`; frame limit 0 means unlimited, below 4096
+/// fails instead of panicking).
+pub fn new(move storage: nostr.nip77.negentropy.storage.vector.Vector, frame_size_limit: i64, up: bool, down: bool) -> Negentropy fails { Nip77Error } {
+    let limit = frame_size_limit
+    if limit == 0i64 {
+        limit = MAX_TIMESTAMP
+    } else if limit < 4096i64 {
+        fail Nip77Error.InvalidFrameLimit
+    }
+    Negentropy {
+        storage,
+        frame_size_limit: limit,
+        is_client: false,
+        initialized: false,
+        up,
+        down,
+        last_ts_in: 0i64,
+        last_ts_out: 0i64,
+        haves: [],
+        havenots: [],
+        aborted: false,
+    }
+}
+
+pub fn Negentropy.abort(mut n: Negentropy) {
+    n.aborted = true
+}
+
+pub fn Negentropy.take_haves(mut n: Negentropy) -> Vec<nostr.ID> {
+    std.mem.take(mut n.haves)
+}
+
+pub fn Negentropy.take_havenots(mut n: Negentropy) -> Vec<nostr.ID> {
+    std.mem.take(mut n.havenots)
+}
+
+pub fn Negentropy.is_client(n: Negentropy) -> bool {
+    n.is_client
+}
+
+/// Begin a client reconciliation (Go `Start`): returns the first hex query.
+pub fn Negentropy.start(mut n: Negentropy) -> str {
+    n.initialized = true
+    n.is_client = true
+    n.last_ts_out = 0i64
+    let out = std.bytes.Bytes.new()
+    out.push_byte(PROTOCOL_VERSION)
+    n.split_range(0i64, n.storage.size(), infinite_bound(), mut out)
+    nostr.hex_encode(out.view_of())
+}
+
+/// Reconcile one hex message (Go `Reconcile`). Returns the next hex
+/// message to send, or "" when a client session is finished.
+pub fn Negentropy.reconcile(mut n: Negentropy, msg_hex: str) -> str fails { Nip77Error } {
+    n.initialized = true
+    let msgb = try { nostr.hex_decode(msg_hex.clone())? } catch {
+        std.Malformed { .. } => fail Nip77Error.InvalidHex,
+    }
+    let reader = Reader { data: msgb, pos: 0u64 }
+    let output = n.reconcile_aux(mut reader)?
+    if output.len() == 1u64 && n.is_client {
+        return ""
+    }
+    nostr.hex_encode(output.view_of())
+}
+
+priv struct Reader {
+    data: Vec<u8>,
+    pos: u64,
+}
+
+priv fn Reader.remaining(r: Reader) -> u64 {
+    r.data.len() - r.pos
+}
+
+priv fn Reader.read_byte(mut r: Reader) -> u8 fails { Nip77Error } {
+    if r.pos >= r.data.len() {
+        fail Nip77Error.ReadFailed
+    }
+    let b = r.data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn Reader.read_exact(mut r: Reader, n: u64) -> Vec<u8> fails { Nip77Error } {
+    if r.remaining() < n {
+        fail Nip77Error.ReadFailed
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(r.data.view_of()[r.pos..r.pos + n])
+    r.pos += n
+    out
+}
+
+priv fn read_varint(mut r: Reader) -> u64 fails { Nip77Error } {
+    let res: u64 = 0u64
+    loop {
+        let b = r.read_byte()?
+        if res > (9223372036854775807u64 >> 7u32) {
+            fail Nip77Error.VarIntOverflow
+        }
+        res = (res << 7u32) | ((b & 127u8).to_u64())
+        if (b & 128u8) == 0u8 {
+            break
+        }
+    }
+    res
+}
+
+/// Encode a varint (7-bit groups, high bit set on all but the last byte).
+pub fn write_varint(mut w: std.bytes.Bytes, n: u64) {
+    if n == 0u64 {
+        w.push_byte(0u8)
+        return
+    }
+    let groups: Vec<u8> = []
+    let v = n
+    while v != 0u64 {
+        groups.push((v & 0x7fu64).to_u8())
+        v = v >> 7u32
+    }
+    let idx = groups.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let byte = groups[idx]
+        if idx != 0u64 {
+            byte = byte | 0x80u8
+        }
+        w.push_byte(byte)
+    }
+}
+
+priv fn Negentropy.read_timestamp(mut n: Negentropy, mut r: Reader) -> nostr.Timestamp fails { Nip77Error } {
+    let delta = read_varint(mut r)?
+    if delta == 0u64 {
+        n.last_ts_in = MAX_TIMESTAMP
+        return nostr.Timestamp { secs: MAX_TIMESTAMP }
+    }
+    let ts = n.last_ts_in + (delta - 1u64).to_i64()
+    n.last_ts_in = ts
+    nostr.Timestamp { secs: ts }
+}
+
+priv fn Negentropy.read_bound(mut n: Negentropy, mut r: Reader) -> nostr.nip77.negentropy.Bound fails { Nip77Error } {
+    let timestamp = n.read_timestamp(mut r)?
+    let length = read_varint(mut r)?
+    if length > 32u64 {
+        fail Nip77Error.BoundTooLong { len: length }
+    }
+    let prefix = r.read_exact(length)?
+    nostr.nip77.negentropy.Bound { timestamp, id_prefix: prefix }
+}
+
+priv fn Negentropy.write_timestamp(mut n: Negentropy, mut w: std.bytes.Bytes, timestamp: nostr.Timestamp) {
+    if timestamp.secs == MAX_TIMESTAMP {
+        n.last_ts_out = MAX_TIMESTAMP
+        write_varint(mut w, 0u64)
+        return
+    }
+    let delta = timestamp.secs - n.last_ts_out
+    n.last_ts_out = timestamp.secs
+    write_varint(mut w, (delta + 1i64).to_u64())
+}
+
+priv fn Negentropy.write_bound(mut n: Negentropy, mut w: std.bytes.Bytes, bound: nostr.nip77.negentropy.Bound) {
+    n.write_timestamp(mut w, bound.timestamp)
+    write_varint(mut w, bound.id_prefix.len())
+    w.push_bytes(bound.id_prefix.view_of())
+}
+
+priv fn minimal_bound(prev: nostr.nip77.negentropy.Item, curr: nostr.nip77.negentropy.Item) -> nostr.nip77.negentropy.Bound {
+    if curr.timestamp.secs != prev.timestamp.secs {
+        return nostr.nip77.negentropy.Bound { timestamp: curr.timestamp, id_prefix: [] }
+    }
+    let shared: u64 = 0u64
+    while shared < 31u64 {
+        if curr.id.bytes[shared] != prev.id.bytes[shared] {
+            break
+        }
+        shared += 1u64
+    }
+    let prefix: Vec<u8> = []
+    prefix.push_bytes(curr.id.bytes[0..shared + 1u64])
+    nostr.nip77.negentropy.Bound { timestamp: curr.timestamp, id_prefix: prefix }
+}
+
+priv fn Negentropy.split_range(mut n: Negentropy, lower: i64, upper: i64, upper_bound: nostr.nip77.negentropy.Bound, mut output: std.bytes.Bytes) {
+    let num_elems = upper - lower
+    if num_elems < BUCKETS * 2i64 {
+        n.write_bound(mut output, upper_bound)
+        output.push_byte(2u8)
+        write_varint(mut output, num_elems.to_u64())
+        let items = n.storage.range_items(lower, upper)
+        for item in items {
+            output.push_bytes(item.id.bytes)
+        }
+        return
+    }
+    let items_per_bucket = num_elems / BUCKETS
+    let buckets_with_extra = num_elems % BUCKETS
+    let curr: i64 = lower
+    for i in 0..BUCKETS {
+        let bucket_size = items_per_bucket
+        if i < buckets_with_extra {
+            bucket_size += 1i64
+        }
+        let fingerprint = n.storage.fingerprint(curr, curr + bucket_size)
+        curr += bucket_size
+        let next_bound = if curr == upper {
+            upper_bound.clone()
+        } else {
+            let prev_item = vec_first_or_zero(n.storage.range_items(curr - 1i64, curr))
+            let curr_item = vec_first_or_zero(n.storage.range_items(curr, curr + 1i64))
+            minimal_bound(prev_item, curr_item)
+        }
+        n.write_bound(mut output, next_bound)
+        output.push_byte(1u8)
+        output.push_bytes(fingerprint)
+    }
+}
+
+priv fn vec_first_or_zero(v: Vec<nostr.nip77.negentropy.Item>) -> nostr.nip77.negentropy.Item {
+    if v.is_empty() {
+        nostr.nip77.negentropy.Item { timestamp: nostr.Timestamp { secs: 0i64 }, id: nostr.ZeroID }
+    } else {
+        v[0].clone()
+    }
+}
+
+priv fn Negentropy.emit_have(mut n: Negentropy, id: nostr.ID) -> () fails { Nip77Error } {
+    if n.aborted {
+        fail Nip77Error.Aborted
+    }
+    n.haves.push(id)
+}
+
+priv fn Negentropy.emit_havenot(mut n: Negentropy, id: nostr.ID) -> () fails { Nip77Error } {
+    if n.aborted {
+        fail Nip77Error.Aborted
+    }
+    n.havenots.push(id)
+}
+
+priv fn Negentropy.reconcile_aux(mut n: Negentropy, mut reader: Reader) -> Vec<u8> fails { Nip77Error } {
+    n.last_ts_in = 0i64
+    n.last_ts_out = 0i64
+    let full_output = std.bytes.Bytes.new()
+    full_output.push_byte(PROTOCOL_VERSION)
+    let pv = reader.read_byte()?
+    if pv != PROTOCOL_VERSION {
+        if n.is_client {
+            fail Nip77Error.UnsupportedVersion { got: pv.to_u64() }
+        }
+        return full_output.into_vec()
+    }
+    let prev_index: i64 = 0i64
+    let prev_bound = infinite_bound()
+    let skipping = false
+    let their_items: std.Set<nostr.ID> = std.Set.new()
+    while reader.remaining() > 0u64 {
+        let partial = std.bytes.Bytes.new()
+        let curr_bound = n.read_bound(mut reader)?
+        let mode_val = read_varint(mut reader)?
+        let mode: nostr.nip77.negentropy.Mode = match mode_val {
+            0u64 => nostr.nip77.negentropy.Mode.Skip,
+            1u64 => nostr.nip77.negentropy.Mode.Fingerprint,
+            2u64 => nostr.nip77.negentropy.Mode.IdList,
+            _ => fail Nip77Error.UnexpectedMode { got: mode_val },
+        }
+        let lower = prev_index
+        let upper = n.storage.find_lower_bound(prev_index, n.storage.size(), curr_bound.clone())
+        match mode {
+            .Skip => {
+                skipping = true
+            }
+            .Fingerprint => {
+                let fp_bytes = reader.read_exact(16u64)?
+                let their_fp: [u8; 16] = [0u8; 16]
+                for i in 0..16u64 { their_fp[i] = fp_bytes[i] }
+                let our_fp = n.storage.fingerprint(lower, upper)
+                if their_fp == our_fp {
+                    skipping = true
+                } else {
+                    if skipping {
+                        skipping = false
+                        n.write_bound(mut partial, prev_bound.clone())
+                        partial.push_byte(0u8)
+                    }
+                    n.split_range(lower, upper, curr_bound.clone(), mut partial)
+                }
+            }
+            .IdList => {
+                let num_ids = read_varint(mut reader)?
+                if num_ids > reader.remaining() / 32u64 {
+                    fail Nip77Error.IdsExceedMessage
+                }
+                their_items.clear()
+                for _ in 0..num_ids {
+                    let id_bytes = reader.read_exact(32u64)?
+                    let id = nostr.ID.from_slice(id_bytes.view_of()) ?? nostr.ZeroID
+                    their_items.insert(id)
+                }
+                let our_items = n.storage.range_items(lower, upper)
+                for item in our_items {
+                    if their_items.contains(item.id) {
+                        their_items.remove(item.id)
+                    } else if n.is_client && n.up {
+                        n.emit_have(item.id)?
+                    }
+                }
+                if n.is_client {
+                    if n.down {
+                        for their_id in their_items.items_view() {
+                            n.emit_havenot(their_id.clone())?
+                        }
+                    }
+                    skipping = true
+                } else {
+                    if skipping {
+                        skipping = false
+                        n.write_bound(mut partial, prev_bound.clone())
+                        partial.push_byte(0u8)
+                    }
+                    let response_ids = std.bytes.Bytes.new()
+                    let responses: u64 = 0u64
+                    let end_bound = curr_bound.clone()
+                    let new_upper = upper
+                    for item in our_items {
+                        if n.frame_size_limit - 200i64 < full_output.len().to_i64() + response_ids.len().to_i64() {
+                            let prefix: Vec<u8> = []
+                            prefix.push_bytes(item.id.bytes)
+                            end_bound = nostr.nip77.negentropy.Bound { timestamp: item.timestamp, id_prefix: prefix }
+                            new_upper = lower + responses.to_i64()
+                            break
+                        }
+                        response_ids.push_bytes(item.id.bytes)
+                        responses += 1u64
+                    }
+                    n.write_bound(mut partial, end_bound.clone())
+                    partial.push_byte(2u8)
+                    write_varint(mut partial, responses)
+                    partial.push_bytes(response_ids.view_of())
+                    full_output.push_bytes(partial.view_of())
+                    partial.clear()
+                    upper = new_upper
+                }
+            }
+        }
+        if n.frame_size_limit - 200i64 < full_output.len().to_i64() + partial.len().to_i64() {
+            let remaining_fp = n.storage.fingerprint(upper, n.storage.size())
+            n.write_bound(mut full_output, infinite_bound())
+            full_output.push_byte(1u8)
+            full_output.push_bytes(remaining_fp)
+            break
+        }
+        full_output.push_bytes(partial.view_of())
+        prev_index = upper
+        prev_bound = curr_bound.clone()
+    }
+    full_output.into_vec()
+}

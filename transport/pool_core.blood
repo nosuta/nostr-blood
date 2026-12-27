@@ -22,6 +22,9 @@ pub enum PoolOut {
     AuthChallenge { relay_url: str, challenge: str },
     Ok { relay_url: str, event_id: nostr.ID, ok: bool, reason: str },
     Count { pool_serial: i64, relay_url: str, count: u32, hyper_log_log: Option<Vec<u8>> },
+    /// A frame the relay core could not parse as a nostr envelope,
+    /// carried verbatim (e.g. NIP-77 NEG-* protocol messages).
+    Unknown { relay_url: str, text: str },
 }
 
 /// A publish result for one relay (Go `PublishResult`).
@@ -394,7 +397,9 @@ priv fn PoolCore.translate_out(mut pool: PoolCore, move relay_url: str, relay_ou
                 .None => {},
             }
         }
-        .Unknown(_) => {},
+        .Unknown(text) => {
+            out.push(nostr.transport.PoolOut.Unknown { relay_url, text: text.clone() })
+        }
     }
 }
 

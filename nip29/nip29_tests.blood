@@ -1,0 +1,107 @@
+// Ported from ../nostr/nip29/nip29_test.go (group event round trip) plus
+// moderation prepare/apply coverage.
+namespace nostr.nip29
+
+const ALICE_HEX: str = "eadad094b75b4690e7ee7124522861b8d81d5ed92e81eb678e776d1164d1efe9"
+
+test "group event back and forth" {
+    provide { nostr.Shim } {
+        let group1 = new_group("relay.com'xyz")?
+        group1.name = "banana"
+        group1.is_private = true
+        let meta1 = group1.to_metadata_event()
+        assert meta1.tags.get_d() == "xyz"
+        assert meta1.tags.find_with_value("name", "banana") is .Some(_)
+        assert meta1.tags.has("private")
+        let group2 = new_group("groups.com'abc")?
+        let alice = nostr.PubKey.must_from_hex(ALICE_HEX)
+        group2.members.insert(alice, [Role { name: "nada", description: "" }])
+        let admins2 = group2.to_admins_event()
+        assert admins2.tags.get_d() == "abc"
+        assert admins2.tags.items.len() == 2u64
+        if admins2.tags.find_with_value("p", ALICE_HEX) is .Some(tag) {
+            assert tag.items[2] == "nada"
+        } else {
+            assert false
+        }
+        let members2 = group2.to_members_event()
+        assert members2.tags.items.len() == 2u64
+        group1.merge_in_members_event(members2)?
+        assert group1.members.len() == 1u64
+        assert (group1.members.get_cloned(alice) ?? []).is_empty()
+        group1.merge_in_admins_event(admins2)?
+        assert group1.members.len() == 1u64
+        assert (group1.members.get_cloned(alice) ?? [])[0].name == "nada"
+        group2.merge_in_metadata_event(meta1)?
+        assert group2.name == "banana"
+        assert group2.address.id == "abc"
+    }
+}
+
+test "moderation put and remove user" {
+    provide { nostr.Shim } {
+        let alice = nostr.PubKey.must_from_hex(ALICE_HEX)
+        let evt = nostr.Event {
+            kind: nostr.KindSimpleGroupPutUser,
+            pubkey: alice,
+            created_at: nostr.Timestamp { secs: 100i64 },
+            tags: nostr.Tags { items: [nostr.Tag { items: ["p", ALICE_HEX, "moderator"] }] },
+            ..nostr.Event.new()
+        }
+        let action = prepare_moderation_action(evt)?
+        assert action.name() == "put-user"
+        let group = new_group("relay.com'g1")?
+        action.apply(mut group)
+        assert group.members.contains(alice)
+        assert group.last_members_update.secs == 100i64
+        let remove_evt = nostr.Event {
+            kind: nostr.KindSimpleGroupRemoveUser,
+            pubkey: alice,
+            created_at: nostr.Timestamp { secs: 200i64 },
+            tags: nostr.Tags { items: [nostr.Tag { items: ["p", ALICE_HEX] }] },
+            ..nostr.Event.new()
+        }
+        let remove_action = prepare_moderation_action(remove_evt)?
+        remove_action.apply(mut group)
+        assert !group.members.contains(alice)
+        assert group.last_admins_update.secs == 200i64
+    }
+}
+
+test "moderation edit metadata and invite" {
+    provide { nostr.Shim } {
+        let alice = nostr.PubKey.must_from_hex(ALICE_HEX)
+        let evt = nostr.Event {
+            kind: nostr.KindSimpleGroupEditMetadata,
+            pubkey: alice,
+            created_at: nostr.Timestamp { secs: 50i64 },
+            tags: nostr.Tags { items: [nostr.Tag { items: ["name", "New Name"] }, nostr.Tag { items: ["closed"] }] },
+            ..nostr.Event.new()
+        }
+        let action = prepare_moderation_action(evt)?
+        assert action.name() == "edit-metadata"
+        let group = new_group("relay.com'g1")?
+        group.name = "Old"
+        action.apply(mut group)
+        assert group.name == "New Name"
+        assert group.is_closed
+        let invite_evt = nostr.Event {
+            kind: nostr.KindSimpleGroupCreateInvite,
+            tags: nostr.Tags { items: [nostr.Tag { items: ["code", "code-1"] }] },
+            ..nostr.Event.new()
+        }
+        let invite = prepare_moderation_action(invite_evt)?
+        invite.apply(mut group)
+        assert group.invite_codes == ["code-1"]
+    }
+}
+
+test "group address parse" {
+    let gid = parse_group_address("relay.com'xyz")?
+    assert gid.relay == "wss://relay.com"
+    assert gid.id == "xyz"
+    assert gid.string() == "relay.com'xyz"
+    assert gid.is_valid()
+    let bad: bool = try { parse_group_address("noquote")?; false } catch { Nip29Error.InvalidGroupAddress => true, Nip29Error.WrongKind { .. } | Nip29Error.StaleEvent | Nip29Error.InvalidPubKeyTag | Nip29Error.MissingPTags | Nip29Error.InvalidKindValue | Nip29Error.MissingMetadataTags | Nip29Error.InvalidEventId | Nip29Error.MissingETag | Nip29Error.MissingCodeTags | Nip29Error.TooManyCodeTags | Nip29Error.UnsupportedKind { .. } => false }
+    assert bad
+}

@@ -1,0 +1,45 @@
+namespace nostr.nipb0.blossom
+
+test "blob descriptor round trip" {
+    let bd = BlobDescriptor {
+        url: "https://blossom.example/abc",
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        size: 1234i64,
+        mime_type: "image/png",
+        uploaded: nostr.Timestamp { secs: 1700000000i64 },
+    }
+    let text = bd.string()
+    assert text == "{\"url\":\"https://blossom.example/abc\",\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"size\":1234,\"type\":\"image/png\",\"uploaded\":1700000000}"
+    let back = parse_blob_descriptor(text)?
+    assert back == bd
+    assert upload_url("https://blossom.example/") == "https://blossom.example/upload"
+    assert upload_url("https://blossom.example") == "https://blossom.example/upload"
+    assert get_extension("image/png") == ".png"
+    assert get_extension("application/vnd.sqlite3") == "sqlite3"
+    assert get_extension("") == ""
+    assert get_extension("application/x-unknown-thing") == ""
+}
+
+test "authorization event and header" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let now = nostr.Timestamp { secs: 1700000000i64 }
+        let evt = authorization_event("upload", ["abc123".clone(), ""], "https://blossom.example", "", 0i64, now)
+        assert evt.kind == KIND_AUTH
+        assert evt.content == "Blossom upload"
+        assert evt.tags.items[0].items == ["t", "upload"]
+        assert evt.tags.items[1].items == ["expiration", "1700000300"]
+        assert evt.tags.items[2].items == ["x", "abc123"]
+        assert evt.tags.items[3].items == ["server", "https://blossom.example"]
+        assert evt.tags.items.len() == 4u64
+        let header = authorization_header(nostr.KeyOne, "get", ["abc123".clone()], "", "", 60i64, now)?
+        assert header.starts_with("Nostr ")
+        let b64 = header[6u64..].clone()
+        let raw = nostr.hex_decode("") ?? []
+        let _ = raw
+        let decoded = std.enc.base64_decode_vec(b64.clone(), std.enc.Base64.Standard)?
+        let text = std.text.from_utf8_lossy(decoded.view_of())
+        let parsed = nostr.Event.from_json(text.clone())?
+        assert parsed.kind == KIND_AUTH
+        assert parsed.verify_signature()
+    }
+}

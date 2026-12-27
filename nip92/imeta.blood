@@ -1,0 +1,82 @@
+// NIP-92 imeta tags. Ported from ../nostr/nip92/imeta.go.
+namespace nostr.nip92
+
+/// One parsed imeta tag entry.
+@derive(Eq)
+pub struct IMetaEntry {
+    pub url: str,
+    pub blurhash: str,
+    pub width: i64,
+    pub height: i64,
+    pub alt: str,
+}
+
+/// A parsed imeta tag collection.
+@derive(Eq)
+pub struct IMeta {
+    pub entries: Vec<IMetaEntry>,
+}
+
+pub fn IMeta.get(imeta: IMeta, url: str) -> Option<IMetaEntry> {
+    for entry in imeta.entries {
+        if entry.url == url {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+pub fn IMeta.len(imeta: IMeta) -> u64 {
+    imeta.entries.len()
+}
+
+/// Parse imeta tags. Returns None if any "dim" value is malformed
+/// (Go returns nil for the whole parse in that case).
+pub fn parse_tags(tags: nostr.Tags) -> Option<IMeta> {
+    let entries: Vec<IMetaEntry> = []
+    for tag in tags.items {
+        if tag.items.len() > 2u64 && tag.items[0] == "imeta" {
+            let entry = IMetaEntry { url: "", blurhash: "", width: 0i64, height: 0i64, alt: "" }
+            for item in tag.items.slice(1u64, tag.items.len()) {
+                let div = match find_byte_str(item, 32u8) {
+                    .Some(d) => d,
+                    .None => continue,
+                }
+                let key = item[0..div]
+                let value = item[div + 1u64..].clone()
+                match key {
+                    "url" => { entry.url = value },
+                    "alt" => { entry.alt = value },
+                    "blurhash" => { entry.blurhash = value },
+                    "dim" => {
+                        let x_at = find_byte_str(value.clone(), 120u8) ?? return .None
+                        let x = parse_i64_or(value[0..x_at].clone()) ?? return .None
+                        let y = parse_i64_or(value[x_at + 1u64..].clone()) ?? return .None
+                        entry.width = x
+                        entry.height = y
+                    }
+                    _ => {},
+                }
+            }
+            entries.push(entry)
+        }
+    }
+    if entries.is_empty() {
+        .None
+    } else {
+        .Some(IMeta { entries })
+    }
+}
+
+priv fn find_byte_str(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let at = std.bytes.find_byte(b, 0u64, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+priv fn parse_i64_or(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}

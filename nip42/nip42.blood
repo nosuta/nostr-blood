@@ -1,0 +1,155 @@
+// NIP-42 authentication helpers. Ported from ../nostr/nip42/nip42.go.
+namespace nostr.nip42
+
+/// NIP-42 validation failures (Go error strings as variants).
+pub enum Nip42Error {
+    WrongKind { got: u16 },
+    MissingChallenge,
+    ChallengeMismatch { got: str },
+    ServerMisconfigured,
+    MissingRelayTag,
+    InvalidRelayTag { tag: str },
+    RelayMismatch { expected: str, got: str },
+    TooFuture,
+    TooPast,
+    InvalidSignature,
+}
+
+/// Build the unsigned AUTH event for a challenge (Go
+/// `CreateUnsignedAuthEvent`; the caller signs it).
+pub fn create_unsigned_auth_event(challenge: str, pubkey: nostr.PubKey, relay_url: str, created_at: nostr.Timestamp) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.pubkey = pubkey
+    evt.created_at = created_at
+    evt.kind = nostr.KindClientAuthentication
+    evt.tags = nostr.Tags {
+        items: [
+            nostr.Tag { items: ["relay", relay_url.clone()] },
+            nostr.Tag { items: ["challenge", challenge.clone()] },
+        ],
+    }
+    evt
+}
+
+/// The relay URL from an AUTH event's "relay" tag, or "".
+pub fn get_relay_url_from_auth_event(event: nostr.Event) -> str {
+    for tag in event.tags.items {
+        if tag.items.len() >= 2u64 && tag.items[0] == "relay" {
+            return tag.items[1].clone()
+        }
+    }
+    ""
+}
+
+/// The challenge from an AUTH event's "challenge" tag, if present.
+pub fn challenge_from_auth_event(event: nostr.Event) -> Option<str> {
+    match event.tags.find("challenge") {
+        .Some(tag) => .Some(tag.items[1].clone()),
+        .None => .None,
+    }
+}
+
+/// Whether a relay reason string is an auth-required notice
+/// (the pool's retry trigger).
+pub fn is_auth_required_reason(reason: str) -> bool {
+    reason.starts_with("auth-required:")
+}
+
+/// Validate an AUTH event for `challenge` at `relay_url` as of `now`
+/// (Go `ValidateAuthEvent`, including its check order).
+pub fn validate_auth_event(event: nostr.Event, challenge: str, relay_url: str, now: nostr.Timestamp) -> nostr.PubKey needs { nostr.Shim } fails { Nip42Error } {
+    if event.kind != nostr.KindClientAuthentication {
+        fail Nip42Error.WrongKind { got: event.kind.v }
+    }
+    match event.tags.find_with_value("challenge", challenge) {
+        .Some(_) => {},
+        .None => {
+            match event.tags.find("challenge") {
+                .Some(tag) => fail Nip42Error.ChallengeMismatch { got: tag.items[1].clone() },
+                .None => fail Nip42Error.MissingChallenge,
+            }
+        }
+    }
+    let expected = match parse_url(relay_url) {
+        .Some(u) => u,
+        .None => fail Nip42Error.ServerMisconfigured,
+    }
+    let relay_tag = match event.tags.find("relay") {
+        .Some(t) => t,
+        .None => fail Nip42Error.MissingRelayTag,
+    }
+    let found = match parse_url(relay_tag.items[1].clone()) {
+        .Some(u) => u,
+        .None => fail Nip42Error.InvalidRelayTag { tag: relay_tag.items[1].clone() },
+    }
+    if expected != found {
+        fail Nip42Error.RelayMismatch { expected: expected.3.clone(), got: found.3.clone() }
+    }
+    if event.created_at.secs > now.secs + 600i64 {
+        fail Nip42Error.TooFuture
+    }
+    if event.created_at.secs < now.secs - 600i64 {
+        fail Nip42Error.TooPast
+    }
+    if !event.verify_signature() {
+        fail Nip42Error.InvalidSignature
+    }
+    event.pubkey
+}
+
+/// URL comparison key: (scheme, host, path) of the lowercased URL with a
+/// single trailing slash trimmed (Go nip42 parseURL).
+priv fn parse_url(input: str) -> Option<(str, str, str, str)> {
+    let s0 = if input.ends_with("/") { input[0..input.len() - 1u64].clone() } else { input.clone() }
+    let s = lower_ascii(s0)
+    let b: [u8] = s
+    for c in b {
+        if c <= 0x20u8 || c == 0x7fu8 {
+            return .None
+        }
+    }
+    let sep = find_substr(s.clone(), "://") ?? return .Some(("", "", strip_query(s.clone()), s.clone()))
+    let scheme = s[0..sep].clone()
+    let rest = s[sep + 3u64..].clone()
+    let slash = find_byte_str(rest.clone(), 47u8) ?? rest.len()
+    let host = rest[0..slash].clone()
+    let path = strip_query(rest[slash..].clone())
+    .Some((scheme, host, path, s.clone()))
+}
+
+priv fn strip_query(s: str) -> str {
+    let b: [u8] = s
+    let q = std.bytes.find_byte(b, 0u64, b.len(), 63u8)
+    let h = std.bytes.find_byte(b, 0u64, b.len(), 35u8)
+    let end = b.len()
+    if q < end { end = q }
+    if h < end { end = h }
+    s[0..end].clone()
+}
+
+priv fn find_byte_str(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let at = std.bytes.find_byte(b, 0u64, b.len(), byte)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+priv fn find_substr(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()),
+    }
+}

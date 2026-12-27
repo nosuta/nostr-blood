@@ -1,0 +1,14 @@
+namespace nostr.nip73
+
+test "external pointer" {
+    let ep = external_pointer_from_tag(nostr.Tag { items: ["i", "https://example.com/x"] })?
+    assert ep.thing == "https://example.com/x"
+    assert ep.as_tag() == nostr.Tag { items: ["i", "https://example.com/x"] }
+    assert ep.as_tag_reference() == "https://example.com/x"
+    assert !ep.matches_event(nostr.Event.new())
+    assert ep.as_filter() == nostr.Filter.new()
+    let as_pointer = nostr.Pointer.External(ep.clone())
+    assert as_pointer.as_tag_reference() == "https://example.com/x"
+    let bad: bool = try { external_pointer_from_tag(nostr.Tag { items: ["i"] })?; false } catch { std.Malformed { .. } => true }
+    assert bad
+}

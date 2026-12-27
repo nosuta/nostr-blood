@@ -1,0 +1,46 @@
+// Blossom authorization (BUD-11). Ported from
+// ../nostr/nipb0/blossom/auth.go (I/O-free: the caller signs or sends).
+namespace nostr.nipb0.blossom
+
+/// The Blossom authorization event kind (same numeric kind as blobs).
+pub const KIND_AUTH: nostr.Kind = nostr.KindBlobs
+
+/// Default authorization token lifetime in seconds (Go DefaultAuthTTL 5m).
+pub const DEFAULT_AUTH_TTL_SECS: i64 = 300i64
+
+/// Build the unsigned BUD-11 authorization event (Go
+/// `AuthorizationEvent`): a non-positive ttl falls back to the default,
+/// an empty content becomes "Blossom <verb>".
+pub fn authorization_event(verb: str, hashes: Vec<str>, server: str, content: str, ttl_secs: i64, now: nostr.Timestamp) -> nostr.Event {
+    let ttl = if ttl_secs <= 0i64 { DEFAULT_AUTH_TTL_SECS } else { ttl_secs }
+    let text = if content == "" { "Blossom ${verb}" } else { content.clone() }
+    let evt = nostr.Event.new()
+    evt.created_at = now
+    evt.kind = KIND_AUTH
+    evt.content = text
+    evt.tags.items.push(nostr.Tag { items: ["t", verb.clone()] })
+    evt.tags.items.push(nostr.Tag { items: ["expiration", "${now.secs + ttl}"] })
+    for h in hashes {
+        if h != "" {
+            evt.tags.items.push(nostr.Tag { items: ["x", h.clone()] })
+        }
+    }
+    if server != "" {
+        evt.tags.items.push(nostr.Tag { items: ["server", server.clone()] })
+    }
+    evt
+}
+
+/// Encode a signed authorization event as an Authorization header value.
+pub fn authorization_header_value(evt: nostr.Event) -> str {
+    let raw: [u8] = evt.to_json()
+    "Nostr ${std.enc.base64_str(raw, std.enc.Base64.Standard)}"
+}
+
+/// Build and sign an authorization event with a secret key, returning the
+/// Authorization header value (Go `AuthorizationHeader` with a local signer).
+pub fn authorization_header(sk: nostr.SecretKey, verb: str, hashes: Vec<str>, server: str, content: str, ttl_secs: i64, now: nostr.Timestamp) -> str needs { nostr.Shim, std.sys.Random } fails { std.Malformed, std.os.Errno } {
+    let evt = authorization_event(verb.clone(), hashes.clone(), server.clone(), content.clone(), ttl_secs, now)
+    evt.sign(sk)?
+    authorization_header_value(evt)
+}

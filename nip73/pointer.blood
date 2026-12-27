@@ -1,0 +1,35 @@
+// External pointers (URLs and other "i" tag values). Ported from
+// ../nostr/nip73/pointer.go.
+namespace nostr.nip73
+
+/// A pointer to an external thing (a URL).
+@derive(Eq, std.Hash)
+pub struct ExternalPointer {
+    pub thing: str,
+}
+
+/// Build an ExternalPointer from an "i" tag (Go `ExternalPointerFromTag`).
+pub fn external_pointer_from_tag(tag: nostr.Tag) -> ExternalPointer fails { std.Malformed } {
+    if tag.items.len() < 2u64 {
+        fail std.Malformed { at: 0 }
+    }
+    ExternalPointer { thing: tag.items[1].clone() }
+}
+
+pub fn ExternalPointer.matches_event(ep: ExternalPointer, evt: nostr.Event) -> bool {
+    let _ = ep.thing.len() + evt.content.len()
+    false
+}
+
+pub fn ExternalPointer.as_tag_reference(ep: ExternalPointer) -> str {
+    ep.thing.clone()
+}
+
+pub fn ExternalPointer.as_filter(ep: ExternalPointer) -> nostr.Filter {
+    let _ = ep
+    nostr.Filter.new()
+}
+
+pub fn ExternalPointer.as_tag(ep: ExternalPointer) -> nostr.Tag {
+    nostr.Tag { items: ["i", ep.thing.clone()] }
+}

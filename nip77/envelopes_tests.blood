@@ -1,0 +1,28 @@
+namespace nostr.nip77
+
+test "neg envelopes round trip" {
+    let open = NegEnvelope.Open {
+        subscription_id: "nl-tmp",
+        filter: nostr.Filter { kinds: .Some([nostr.KindTextNote]), ..nostr.Filter.new() },
+        message: "abcd",
+    }
+    let text = open.to_json()
+    assert text == "[\"NEG-OPEN\",\"nl-tmp\",{\"kinds\":[1]},\"abcd\"]"
+    match parse_neg_message(text.clone()) {
+        .Some(.Open { subscription_id: s, message: m, .. }) => {
+            assert s == "nl-tmp"
+            assert m == "abcd"
+        }
+        _ => { assert false },
+    }
+    let msg = NegEnvelope.Msg { subscription_id: "nl-tmp", message: "beef" }
+    assert msg.to_json() == "[\"NEG-MSG\",\"nl-tmp\",\"beef\"]"
+    match parse_neg_message(msg.to_json()) {
+        .Some(.Msg { message: m, .. }) => { assert m == "beef" },
+        _ => { assert false },
+    }
+    assert NegEnvelope.Close { subscription_id: "x" }.to_json() == "[\"NEG-CLOSE\",\"x\"]"
+    assert NegEnvelope.Error { subscription_id: "x", reason: "bad" }.to_json() == "[\"NEG-ERR\",\"x\",\"bad\"]"
+    assert parse_neg_message("not an envelope") is .None
+    assert parse_neg_message("[\"EVENT\",{}]") is .None
+}

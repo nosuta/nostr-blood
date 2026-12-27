@@ -1,0 +1,38 @@
+namespace nostr.nip53
+
+test "parse live event quirks" {
+    provide { nostr.Shim } {
+        let pk = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        let evt = nostr.Event {
+            kind: nostr.KindLiveEvent,
+            tags: nostr.Tags {
+                items: [
+                    nostr.Tag { items: ["d", "live1"] },
+                    nostr.Tag { items: ["title", "Live Show"] },
+                    nostr.Tag { items: ["status", "live"] },
+                    nostr.Tag { items: ["starts", "1893456000"] },
+                    nostr.Tag { items: ["streaming", "https://example.com/stream.m3u8"] },
+                    nostr.Tag { items: ["p", pk, "wss://r.com", "host"] },
+                    nostr.Tag { items: ["current_participants", "42"] },
+                ],
+            },
+            ..nostr.Event.new()
+        }
+        let parsed = parse_live_event(evt)
+        assert parsed.identifier == "live1"
+        assert parsed.status == "live"
+        // Go quirk: starts/ends are parsed then discarded.
+        assert !parsed.has_starts
+        assert parsed.streaming == ["https://example.com/stream.m3u8"]
+        assert parsed.current_participants == 42i64
+        if parsed.get_host() is .Some(host) {
+            assert host.role == "host"
+        } else {
+            assert false
+        }
+        let tags = parsed.to_tags()
+        // Go quirk: start is always emitted (zero time -> -62135596800).
+        assert tags.items[1].items == ["title", "Live Show"]
+        assert tags.items[2].items == ["start", "-62135596800"]
+    }
+}

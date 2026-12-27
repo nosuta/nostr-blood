@@ -1,0 +1,360 @@
+// NIP-29 moderation actions. Ported from
+// ../nostr/nip29/moderation_actions.go.
+namespace nostr.nip29
+
+/// A put-user target with role names.
+@derive(Eq)
+pub struct PubKeyRoles {
+    pub pubkey: nostr.PubKey,
+    pub role_names: Vec<str>,
+}
+
+/// A parsed moderation action (Go's Action interface as an enum).
+pub enum Action {
+    PutUser { targets: Vec<PubKeyRoles>, invite_code: str, when: nostr.Timestamp },
+    RemoveUser { targets: Vec<nostr.PubKey>, when: nostr.Timestamp },
+    EditMetadata { edit: EditMetadata },
+    DeleteEvent { targets: Vec<nostr.ID> },
+    CreateGroup { creator: nostr.PubKey, when: nostr.Timestamp },
+    DeleteGroup { when: nostr.Timestamp },
+    CreateInvite { codes: Vec<str> },
+}
+
+/// Edit-metadata payload (Go `EditMetadata`): Option fields mirror the
+/// Go pointers (Some(empty kinds) is the "no-text" clear).
+@derive(Eq)
+pub struct EditMetadata {
+    pub name_value: Option<str>,
+    pub picture_value: Option<str>,
+    pub about_value: Option<str>,
+    pub restricted_value: Option<bool>,
+    pub closed_value: Option<bool>,
+    pub hidden_value: Option<bool>,
+    pub private_value: Option<bool>,
+    pub livekit_value: Option<bool>,
+    pub supported_kinds_value: Option<Vec<nostr.Kind>>,
+    pub replace: bool,
+    pub when: nostr.Timestamp,
+}
+
+pub fn Action.name(action: Action) -> str {
+    match action {
+        .PutUser { .. } => "put-user",
+        .RemoveUser { .. } => "remove-user",
+        .EditMetadata { .. } => "edit-metadata",
+        .DeleteEvent { .. } => "delete-event",
+        .CreateGroup { .. } => "create-group",
+        .DeleteGroup { .. } => "delete-group",
+        .CreateInvite { .. } => "create-invite",
+    }
+}
+
+/// Parse a moderation action event (Go `PrepareModerationAction`).
+pub fn prepare_moderation_action(evt: nostr.Event) -> Action needs { nostr.Shim } fails { Nip29Error } {
+    if evt.kind == nostr.KindSimpleGroupPutUser {
+        prepare_put_user(evt)?
+    } else if evt.kind == nostr.KindSimpleGroupRemoveUser {
+        prepare_remove_user(evt)?
+    } else if evt.kind == nostr.KindSimpleGroupEditMetadata {
+        prepare_edit_metadata(evt)?
+    } else if evt.kind == nostr.KindSimpleGroupDeleteEvent {
+        prepare_delete_event(evt)?
+    } else if evt.kind == nostr.KindSimpleGroupCreateGroup {
+        .CreateGroup { creator: evt.pubkey, when: evt.created_at }
+    } else if evt.kind == nostr.KindSimpleGroupDeleteGroup {
+        .DeleteGroup { when: evt.created_at }
+    } else if evt.kind == nostr.KindSimpleGroupCreateInvite {
+        prepare_create_invite(evt)?
+    } else {
+        fail Nip29Error.UnsupportedKind { got: evt.kind.v }
+    }
+}
+
+priv fn prepare_put_user(evt: nostr.Event) -> Action needs { nostr.Shim } fails { Nip29Error } {
+    let targets: Vec<PubKeyRoles> = []
+    for tag in evt.tags.find_all("p") {
+        let target = try { nostr.PubKey.from_hex_checked(tag.items[1].clone())? } catch {
+            std.Malformed { .. } => fail Nip29Error.InvalidPubKeyTag,
+        }
+        targets.push(PubKeyRoles { pubkey: target, role_names: tag.items.slice(2u64, tag.items.len()) })
+    }
+    let invite_code = ""
+    if evt.tags.find("code") is .Some(ctag) {
+        invite_code = ctag.items[1].clone()
+    }
+    if targets.is_empty() {
+        fail Nip29Error.MissingPTags
+    }
+    .PutUser { targets, invite_code, when: evt.created_at }
+}
+
+priv fn prepare_remove_user(evt: nostr.Event) -> Action needs { nostr.Shim } fails { Nip29Error } {
+    let targets: Vec<nostr.PubKey> = []
+    for tag in evt.tags.find_all("p") {
+        let target = try { nostr.PubKey.from_hex_checked(tag.items[1].clone())? } catch {
+            std.Malformed { .. } => fail Nip29Error.InvalidPubKeyTag,
+        }
+        targets.push(target)
+    }
+    if targets.is_empty() {
+        fail Nip29Error.MissingPTags
+    }
+    .RemoveUser { targets, when: evt.created_at }
+}
+
+priv fn prepare_edit_metadata(evt: nostr.Event) -> Action fails { Nip29Error } {
+    let edit = EditMetadata {
+        name_value: .None,
+        picture_value: .None,
+        about_value: .None,
+        restricted_value: .None,
+        closed_value: .None,
+        hidden_value: .None,
+        private_value: .None,
+        livekit_value: .None,
+        supported_kinds_value: .None,
+        replace: false,
+        when: evt.created_at,
+    }
+    let ok = false
+    let has_name = false
+    for tag in evt.tags.items {
+        if tag.items.len() >= 1u64 {
+            match tag.items[0].clone() {
+                "name" => {
+                    if tag.items.len() >= 2u64 {
+                        edit.name_value = .Some(tag.items[1].clone())
+                        if ok {
+                            edit.replace = true
+                        }
+                        ok = true
+                        has_name = true
+                    }
+                }
+                "picture" => {
+                    if tag.items.len() >= 2u64 {
+                        edit.picture_value = .Some(tag.items[1].clone())
+                        if has_name {
+                            edit.replace = true
+                        }
+                        ok = true
+                    }
+                }
+                "about" => {
+                    if tag.items.len() >= 2u64 {
+                        edit.about_value = .Some(tag.items[1].clone())
+                        if has_name {
+                            edit.replace = true
+                        }
+                        ok = true
+                    }
+                }
+                "supported_kinds" => {
+                    let kinds: Vec<nostr.Kind> = []
+                    for raw in tag.items.slice(1u64, tag.items.len()) {
+                        let parsed = try { std.num.parse_u64(raw.clone())? } catch {
+                            std.Malformed { .. } => fail Nip29Error.InvalidKindValue,
+                            std.Overflow { .. } => fail Nip29Error.InvalidKindValue,
+                        }
+                        if parsed > 65535u64 {
+                            fail Nip29Error.InvalidKindValue
+                        }
+                        kinds.push(nostr.Kind { v: parsed.to_u16() })
+                    }
+                    edit.supported_kinds_value = .Some(kinds)
+                    edit.replace = true
+                }
+                "closed" => {
+                    edit.closed_value = .Some(true)
+                    if has_name {
+                        edit.replace = true
+                    }
+                    ok = true
+                }
+                "open" => {
+                    edit.closed_value = .Some(false)
+                    ok = true
+                }
+                "restricted" => {
+                    edit.restricted_value = .Some(true)
+                    if has_name {
+                        edit.replace = true
+                    }
+                    ok = true
+                }
+                "unrestricted" => {
+                    edit.restricted_value = .Some(false)
+                    ok = true
+                }
+                "hidden" => {
+                    edit.hidden_value = .Some(true)
+                    if has_name {
+                        edit.replace = true
+                    }
+                    ok = true
+                }
+                "visible" => {
+                    edit.hidden_value = .Some(false)
+                    ok = true
+                }
+                "private" => {
+                    edit.private_value = .Some(true)
+                    if has_name {
+                        edit.replace = true
+                    }
+                    ok = true
+                }
+                "public" => {
+                    edit.private_value = .Some(false)
+                    ok = true
+                }
+                "livekit" => {
+                    edit.livekit_value = .Some(true)
+                    edit.replace = true
+                    ok = true
+                }
+                "no-livekit" => {
+                    edit.livekit_value = .Some(false)
+                    ok = true
+                }
+                "no-text" => {
+                    // Go quirk: sets the pointer to nil, i.e. no field change.
+                    ok = true
+                }
+                _ => {},
+            }
+        }
+    }
+    if !ok {
+        fail Nip29Error.MissingMetadataTags
+    }
+    .EditMetadata { edit }
+}
+
+priv fn prepare_delete_event(evt: nostr.Event) -> Action fails { Nip29Error } {
+    let targets: Vec<nostr.ID> = []
+    for tag in evt.tags.find_all("e") {
+        let id = try { nostr.ID.from_hex(tag.items[1].clone())? } catch {
+            std.Malformed { .. } => fail Nip29Error.InvalidEventId,
+        }
+        targets.push(id)
+    }
+    if targets.is_empty() {
+        fail Nip29Error.MissingETag
+    }
+    .DeleteEvent { targets }
+}
+
+priv fn prepare_create_invite(evt: nostr.Event) -> Action fails { Nip29Error } {
+    let codes: Vec<str> = []
+    for tag in evt.tags.find_all("code") {
+        codes.push(tag.items[1].clone())
+    }
+    if codes.is_empty() {
+        fail Nip29Error.MissingCodeTags
+    }
+    if codes.len() > 10u64 {
+        fail Nip29Error.TooManyCodeTags
+    }
+    .CreateInvite { codes }
+}
+
+/// Apply an action to a group (Go `Action.Apply` per variant).
+pub fn Action.apply(action: Action, mut group: Group) {
+    match action {
+        .PutUser { targets, invite_code, when } => {
+            for target in targets {
+                let roles: Vec<Role> = []
+                for role_name in target.role_names {
+                    let dup = false
+                    for existing in roles {
+                        if existing.name == role_name {
+                            dup = true
+                        }
+                    }
+                    if !dup {
+                        roles.push(group.get_role_by_name(role_name))
+                        group.last_admins_update = when
+                    }
+                }
+                group.members.insert(target.pubkey, roles)
+                if invite_code != "" {
+                    let idx: i64 = -1i64
+                    for i in 0..group.invite_codes.len() {
+                        if group.invite_codes[i] == invite_code {
+                            idx = i.to_i64()
+                        }
+                    }
+                    if idx >= 0i64 {
+                        let last = group.invite_codes.len() - 1u64
+                        group.invite_codes[idx.to_u64()] = group.invite_codes[last].clone()
+                        group.invite_codes.truncate(last)
+                    }
+                }
+                group.last_members_update = when
+            }
+        }
+        .RemoveUser { targets, when } => {
+            for tpk in targets {
+                if group.members.get_cloned(tpk) is .Some(roles) {
+                    group.last_members_update = when
+                    if !roles.is_empty() {
+                        group.last_admins_update = when
+                    }
+                }
+                group.members.remove(tpk)
+            }
+        }
+        .EditMetadata { edit } => {
+            group.last_metadata_update = edit.when
+            if edit.replace {
+                group.name = ""
+                group.picture = ""
+                group.about = ""
+                group.is_restricted = false
+                group.is_closed = false
+                group.is_hidden = false
+                group.is_private = false
+                group.has_livekit = false
+                group.supported_kinds = .None
+            }
+            if edit.name_value is .Some(v) { group.name = v.clone() }
+            if edit.picture_value is .Some(v) { group.picture = v.clone() }
+            if edit.about_value is .Some(v) { group.about = v.clone() }
+            if edit.restricted_value is .Some(v) { group.is_restricted = v }
+            if edit.closed_value is .Some(v) { group.is_closed = v }
+            if edit.hidden_value is .Some(v) { group.is_hidden = v }
+            if edit.private_value is .Some(v) { group.is_private = v }
+            if edit.livekit_value is .Some(v) { group.has_livekit = v }
+            if edit.supported_kinds_value is .Some(v) { group.supported_kinds = .Some(v.clone()) }
+        }
+        .DeleteEvent { .. } => {},
+        .CreateGroup { when, .. } => {
+            group.last_metadata_update = when
+            group.last_admins_update = when
+            group.last_members_update = when
+            group.last_livekit_participants_update = when
+        }
+        .DeleteGroup { when } => {
+            group.members = Map.new()
+            group.livekit_participants = []
+            group.is_closed = true
+            group.is_private = true
+            group.is_restricted = true
+            group.is_hidden = true
+            group.name = "[deleted]"
+            group.about = ""
+            group.picture = ""
+            group.has_livekit = false
+            group.last_metadata_update = when
+            group.last_admins_update = when
+            group.last_members_update = when
+            group.last_livekit_participants_update = when
+        }
+        .CreateInvite { codes } => {
+            for c in codes {
+                group.invite_codes.push(c.clone())
+            }
+        }
+    }
+}

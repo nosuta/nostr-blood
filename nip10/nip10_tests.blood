@@ -1,0 +1,62 @@
+// Ported semantics from ../nostr/nip10/nip10.go + its Go test scenarios.
+namespace nostr.nip10
+
+priv fn tags_of(items: Vec<nostr.Tag>) -> nostr.Tags {
+    nostr.Tags { items: items.clone() }
+}
+
+test "thread root and parent pointers" {
+    provide { nostr.Shim } {
+        let root_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let parent_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let tags = tags_of([
+            nostr.Tag { items: ["e", root_id, "wss://r.com", "root"] },
+            nostr.Tag { items: ["e", parent_id, "", "reply"] },
+            nostr.Tag { items: ["p", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"] },
+        ])
+        match get_thread_root(tags) {
+            .Some(.Event(ep)) => { assert ep.id.hex() == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+            _ => { assert false },
+        }
+        match get_immediate_parent(tags) {
+            .Some(.Event(ep)) => { assert ep.id.hex() == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+            _ => { assert false },
+        }
+    }
+}
+
+test "unmarked fallback uses first and last e tags" {
+    provide { nostr.Shim } {
+        let first = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let last = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let tags = tags_of([
+            nostr.Tag { items: ["e", first] },
+            nostr.Tag { items: ["e", last] },
+        ])
+        match get_thread_root(tags) {
+            .Some(.Event(ep)) => { assert ep.id.hex() == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+            _ => { assert false },
+        }
+        match get_immediate_parent(tags) {
+            .Some(.Event(ep)) => { assert ep.id.hex() == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+            _ => { assert false },
+        }
+        assert get_thread_root(tags_of([])) is .None
+        assert get_immediate_parent(tags_of([])) is .None
+    }
+}
+
+test "mention marker is not a parent fallback" {
+    provide { nostr.Shim } {
+        let mentioned = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let root = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let tags = tags_of([
+            nostr.Tag { items: ["e", root, "", "root"] },
+            nostr.Tag { items: ["e", mentioned, "", "mention"] },
+        ])
+        match get_immediate_parent(tags) {
+            .Some(.Event(ep)) => { assert ep.id.hex() == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+            _ => { assert false },
+        }
+    }
+}

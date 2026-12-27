@@ -1,0 +1,234 @@
+// Static-key NIP-46 signer. Ported from
+// ../nostr/nip46/static-key-signer.go (the AuthorizeRequest hook is not
+// ported: Blood stored closures cannot capture, and the default allows all).
+namespace nostr.nip46
+
+/// A signer holding one secret key, with per-client sessions.
+pub struct StaticKeySigner {
+    secret_key: nostr.SecretKey,
+    sessions: Map<nostr.PubKey, nostr.nip46.Session>,
+    pub default_relays: Vec<str>,
+}
+
+pub fn StaticKeySigner.new(move secret_key: nostr.SecretKey) -> StaticKeySigner {
+    StaticKeySigner { secret_key, sessions: Map.new(), default_relays: [] }
+}
+
+priv fn StaticKeySigner.get_or_create_session(mut signer: StaticKeySigner, client_pubkey: nostr.PubKey) -> nostr.nip46.Session needs { nostr.Shim } fails { nostr.nip46.Nip46Error } {
+    if signer.sessions.get_cloned(client_pubkey) is .Some(existing) {
+        return existing
+    }
+    let ck = try { nostr.nip44.generate_conversation_key(client_pubkey, signer.secret_key)? } catch {
+        nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding | nostr.nip44.Nip44Error.KeyDerivation => fail nostr.nip46.Nip46Error.ConversationKey,
+    }
+    let session = nostr.nip46.Session.new(signer.secret_key.public_key(), ck)
+    signer.sessions.insert(client_pubkey, session.clone())
+    session
+}
+
+/// Handle one encrypted request event (Go `HandleRequest`). Returns the
+/// parsed request, the response, and the signed response event.
+pub fn StaticKeySigner.handle_request(mut signer: StaticKeySigner, event: nostr.Event, created_at: nostr.Timestamp) -> (nostr.nip46.Request, nostr.nip46.Response, nostr.Event) needs { nostr.Shim, std.sys.Random } fails { nostr.nip46.Nip46Error, std.os.Errno } {
+    if event.kind != nostr.KindNostrConnect {
+        fail nostr.nip46.Nip46Error.WrongKind { got: event.kind.v }
+    }
+    let session = signer.get_or_create_session(event.pubkey)?
+    let req = session.parse_request(event.clone())?
+    signer.sessions.insert(event.pubkey, session.clone())
+    let result: str = ""
+    let result_err: Option<str> = .None
+    match req.method.clone() {
+        "imagined-nostrconnect" => {
+            if req.params.len() < 2u64 || req.params[1] == "" {
+                result_err = .Some("needs a second argument 'secret'")
+            } else {
+                result = req.params[1].clone()
+            }
+        }
+        "connect" => {
+            result = "ack"
+        }
+        "get_public_key" => {
+            result = session.public_key.hex()
+        }
+        "sign_event" => {
+            result = signer.do_sign_event(req.params.clone(), mut result_err)?
+        }
+        "nip44_encrypt" => {
+            result = signer.do_nip44_crypt(req.params.clone(), true, mut result_err)?
+        }
+        "nip44_decrypt" => {
+            result = signer.do_nip44_crypt(req.params.clone(), false, mut result_err)?
+        }
+        "nip04_encrypt" => {
+            result = signer.do_nip04_crypt(req.params.clone(), true, mut result_err)?
+        }
+        "nip04_decrypt" => {
+            result = signer.do_nip04_crypt(req.params.clone(), false, mut result_err)?
+        }
+        "ping" => {
+            result = "pong"
+        }
+        "switch_relays" => {
+            result = relays_json(signer.default_relays.clone())
+        }
+        _ => {
+            fail nostr.nip46.Nip46Error.UnknownMethod { method: req.method.clone() }
+        }
+    }
+    let (resp, resp_evt) = session.make_response(req.id.clone(), event.pubkey, result.clone(), result_err.clone(), created_at)?
+    try { resp_evt.sign(signer.secret_key)? } catch {
+        std.Malformed { .. } => fail nostr.nip46.Nip46Error.SignFailed,
+        std.os.Errno { .. } => fail nostr.nip46.Nip46Error.SignFailed,
+    }
+    (req, resp, resp_evt)
+}
+
+priv fn StaticKeySigner.do_sign_event(signer: StaticKeySigner, params: Vec<str>, mut result_err: Option<str>) -> str needs { nostr.Shim, std.sys.Random } fails { std.os.Errno } {
+    if params.len() != 1u64 {
+        result_err = .Some("wrong number of arguments to 'sign_event'")
+        return ""
+    }
+    let evt = try { nostr.Event.from_json(params[0].clone())? } catch {
+        std.json.Bad { .. } => {
+            result_err = .Some("failed to decode event/2")
+            return ""
+        }
+        std.Malformed { .. } => {
+            result_err = .Some("failed to decode event/2")
+            return ""
+        }
+    }
+    let signed = evt.clone()
+    try { signed.sign(signer.secret_key)? } catch {
+        std.Malformed { .. } => {
+            result_err = .Some("failed to sign event")
+            return ""
+        }
+        _ => ?
+    }
+    signed.to_json()
+}
+
+priv fn StaticKeySigner.do_nip44_crypt(signer: StaticKeySigner, params: Vec<str>, encrypt: bool, mut result_err: Option<str>) -> str needs { nostr.Shim, std.sys.Random } fails { std.os.Errno } {
+    let method = if encrypt { "nip44_encrypt" } else { "nip44_decrypt" }
+    if params.len() != 2u64 {
+        result_err = .Some("wrong number of arguments to '${method}'")
+        return ""
+    }
+    let third = try { nostr.PubKey.from_hex_checked(params[0].clone())? } catch {
+        std.Malformed { .. } => {
+            result_err = .Some("first argument to '${method}' is not a valid pubkey hex")
+            return ""
+        }
+    }
+    let ck = try { nostr.nip44.generate_conversation_key(third, signer.secret_key)? } catch {
+        nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding | nostr.nip44.Nip44Error.KeyDerivation => {
+            result_err = .Some("failed to compute shared secret")
+            return ""
+        }
+    }
+    if encrypt {
+        try { nostr.nip44.encrypt(params[1].clone(), ck, .None)? } catch {
+            nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding | nostr.nip44.Nip44Error.KeyDerivation => {
+                result_err = .Some("failed to encrypt")
+                return ""
+            }
+            _ => ?
+        }
+    } else {
+        // Go's decrypt branch also reports "failed to encrypt" (quirk kept).
+        try { nostr.nip44.decrypt(params[1].clone(), ck)? } catch {
+            nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding | nostr.nip44.Nip44Error.KeyDerivation => {
+                result_err = .Some("failed to encrypt")
+                return ""
+            }
+        }
+    }
+}
+
+priv fn StaticKeySigner.do_nip04_crypt(signer: StaticKeySigner, params: Vec<str>, encrypt: bool, mut result_err: Option<str>) -> str needs { nostr.Shim, std.sys.Random } fails { std.os.Errno } {
+    let method = if encrypt { "nip04_encrypt" } else { "nip04_decrypt" }
+    if params.len() != 2u64 {
+        result_err = .Some("wrong number of arguments to '${method}'")
+        return ""
+    }
+    let third = try { nostr.PubKey.from_hex_checked(params[0].clone())? } catch {
+        std.Malformed { .. } => {
+            result_err = .Some("first argument to '${method}' is not a valid pubkey hex")
+            return ""
+        }
+    }
+    let shared = try { nostr.nip04.compute_shared_secret(third, signer.secret_key)? } catch {
+        nostr.nip04.Nip04Error.InvalidPublicKey => {
+            result_err = .Some("failed to compute shared secret")
+            return ""
+        }
+        nostr.nip04.Nip04Error.NoIv | nostr.nip04.Nip04Error.InvalidBase64 | nostr.nip04.Nip04Error.InvalidCiphertextLength | nostr.nip04.Nip04Error.InvalidPadding => {
+            result_err = .Some("failed to compute shared secret")
+            return ""
+        }
+    }
+    if encrypt {
+        try { nostr.nip04.encrypt(params[1].clone(), shared)? } catch {
+            _ => ?
+        }
+    } else {
+        try { nostr.nip04.decrypt(params[1].clone(), shared)? } catch {
+            nostr.nip04.Nip04Error.NoIv | nostr.nip04.Nip04Error.InvalidBase64 | nostr.nip04.Nip04Error.InvalidCiphertextLength | nostr.nip04.Nip04Error.InvalidPadding | nostr.nip04.Nip04Error.InvalidPublicKey => {
+                result_err = .Some("failed to encrypt")
+                return ""
+            }
+        }
+    }
+}
+
+priv fn relays_json(relays: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let first = true
+    for r in relays {
+        if first {
+            first = false
+        } else {
+            out.push_byte(44u8)
+        }
+        nostr.escape_json_marshal_string(mut out, r.clone())
+    }
+    out.push_byte(93u8)
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()),
+    }
+}
+
+/// Handle a nostrconnect:// URI's imagined connect request (Go
+/// `HandleNostrConnectURI`): builds the synthetic encrypted request for
+/// `client_pubkey_hex` and runs it through handle_request.
+pub fn StaticKeySigner.handle_nostrconnect_uri(mut signer: StaticKeySigner, client_pubkey_hex: str, secret: str, created_at: nostr.Timestamp) -> (nostr.nip46.Response, nostr.Event) needs { nostr.Shim, std.sys.Random } fails { nostr.nip46.Nip46Error, std.os.Errno } {
+    let client_pubkey = try { nostr.PubKey.from_hex_checked(client_pubkey_hex.clone())? } catch {
+        std.Malformed { .. } => fail nostr.nip46.Nip46Error.InvalidBunkerUrl,
+    }
+    let ck = try { nostr.nip44.generate_conversation_key(client_pubkey, signer.secret_key)? } catch {
+        nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding | nostr.nip44.Nip44Error.KeyDerivation => fail nostr.nip46.Nip46Error.ConversationKey,
+    }
+    let req = nostr.nip46.Request {
+        id: "nostrconnect-${created_at.secs}",
+        method: "imagined-nostrconnect",
+        params: [client_pubkey.hex(), secret.clone()],
+    }
+    let content = try { nostr.nip44.encrypt(req.to_json(), ck, .None)? } catch {
+        nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding | nostr.nip44.Nip44Error.KeyDerivation => fail nostr.nip46.Nip46Error.DecryptFailed,
+        _ => ?
+    }
+    let evt = nostr.Event.new()
+    evt.pubkey = client_pubkey
+    evt.kind = nostr.KindNostrConnect
+    evt.content = content
+    let (_req, resp, resp_evt) = signer.handle_request(evt, created_at)?
+    (resp, resp_evt)
+}
+
+/// The signer's public key.
+pub fn StaticKeySigner.public_key(signer: StaticKeySigner) -> nostr.PubKey needs { nostr.Shim } {
+    signer.secret_key.public_key()
+}

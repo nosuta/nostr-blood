@@ -240,6 +240,7 @@ pub fn encode_pointer(p: nostr.Pointer) -> str {
         }
         .Event(ep) => encode_nevent(ep.id, ep.relays, ep.author),
         .Entity(ep) => encode_naddr(ep.pubkey, ep.kind, ep.identifier, ep.relays),
+        .External(_) => "",
     }
 }
 

@@ -1,0 +1,59 @@
+// Ported semantics from ../nostr/nip42/nip42.go (no Go test file there).
+namespace nostr.nip42
+
+priv fn signed_auth(challenge: str, relay: str) -> nostr.Event needs { nostr.Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let evt = create_unsigned_auth_event(challenge.clone(), nostr.KeyOne.public_key(), relay.clone(), nostr.Timestamp { secs: 1700000000i64 })
+    evt.sign(nostr.KeyOne)?
+    evt
+}
+
+test "create and validate auth event" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let evt = signed_auth("chal-1", "wss://x.com")?
+        assert evt.kind == nostr.KindClientAuthentication
+        assert get_relay_url_from_auth_event(evt) == "wss://x.com"
+        assert challenge_from_auth_event(evt) == .Some("chal-1")
+        assert is_auth_required_reason("auth-required: please sign")
+        assert !is_auth_required_reason("rate-limited:")
+        let pk = validate_auth_event(evt, "chal-1", "wss://x.com/", nostr.Timestamp { secs: 1700000000i64 })?
+        assert pk == nostr.KeyOne.public_key()
+        // URL comparison is case-insensitive and slash-tolerant.
+        let pk2 = validate_auth_event(evt, "chal-1", "WSS://X.COM/", nostr.Timestamp { secs: 1700000000i64 })?
+        assert pk2 == pk
+    }
+}
+
+priv fn validate_code(evt: nostr.Event, challenge: str, relay: str, now: nostr.Timestamp) -> u64 needs { nostr.Shim } {
+    try { validate_auth_event(evt, challenge.clone(), relay.clone(), now)?; 0u64 } catch {
+        Nip42Error.WrongKind { .. } => 1u64,
+        Nip42Error.ChallengeMismatch { .. } => 2u64,
+        Nip42Error.RelayMismatch { .. } => 3u64,
+        Nip42Error.TooPast => 4u64,
+        Nip42Error.TooFuture => 5u64,
+        Nip42Error.InvalidSignature => 6u64,
+        Nip42Error.MissingChallenge => 7u64,
+        Nip42Error.ServerMisconfigured => 8u64,
+        Nip42Error.MissingRelayTag => 9u64,
+        Nip42Error.InvalidRelayTag { .. } => 10u64,
+    }
+}
+
+test "validate auth event failures" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let now = nostr.Timestamp { secs: 1700000000i64 }
+        let evt = signed_auth("chal-1", "wss://x.com")?
+        let wrong_kind = evt.clone()
+        wrong_kind.kind = nostr.KindTextNote
+        assert validate_code(wrong_kind, "chal-1", "wss://x.com", now) == 1u64
+        assert validate_code(evt, "other", "wss://x.com", now) == 2u64
+        assert validate_code(evt, "chal-1", "wss://y.com", now) == 3u64
+        assert validate_code(evt, "chal-1", "wss://x.com", nostr.Timestamp { secs: 1700000000i64 + 601i64 }) == 4u64
+        assert validate_code(evt, "chal-1", "wss://x.com", nostr.Timestamp { secs: 1700000000i64 - 601i64 }) == 5u64
+        let tampered = evt.clone()
+        tampered.content = "x"
+        assert validate_code(tampered, "chal-1", "wss://x.com", now) == 6u64
+        let no_chal = evt.clone()
+        no_chal.tags = nostr.Tags { items: [nostr.Tag { items: ["relay", "wss://x.com"] }] }
+        assert validate_code(no_chal, "chal-1", "wss://x.com", now) == 7u64
+    }
+}

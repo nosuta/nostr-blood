@@ -1,0 +1,21 @@
+namespace nostr.nip23
+
+test "markdown to html basics" {
+    let html = markdown_to_html("# Hello World\n\nSome *emph* and [link](https://example.com).\n")
+    assert html.contains("<h1 id=\"hello-world\">Hello World</h1>")
+    assert html.contains("<em>emph</em>")
+    assert html.contains("<a href=\"https://example.com\">link</a>")
+}
+
+test "markdown tables and lists" {
+    let html = markdown_to_html("| a | b |\n|---|---|\n| 1 | 2 |\n\n- one\n- two\n")
+    assert html.contains("<table>")
+    assert html.contains("<td>1</td>")
+    assert html.contains("<li>one</li>")
+}
+
+test "raw html is escaped" {
+    let html = markdown_to_html("before <script>alert(1)</script> after")
+    assert !html.contains("<script>")
+    assert html.contains("&lt;script&gt;")
+}

@@ -1,0 +1,81 @@
+// NIP-34 repository state announcements. Ported from
+// ../nostr/nip34/state.go.
+namespace nostr.nip34
+
+/// A parsed kind-30618 repository state.
+@derive(Eq)
+pub struct RepositoryState {
+    pub event: nostr.Event,
+    pub id: str,
+    pub head: str,
+    pub tags: Map<str, str>,
+    pub branches: Map<str, str>,
+}
+
+pub fn parse_repository_state(event: nostr.Event) -> RepositoryState {
+    let st = RepositoryState {
+        event: event.clone(),
+        id: "",
+        head: "",
+        tags: Map.new(),
+        branches: Map.new(),
+    }
+    for tag in event.tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        match tag.items[0].clone() {
+            "d" => { st.id = tag.items[1].clone() },
+            "HEAD" => {
+                if tag.items[1].starts_with("ref: refs/heads/") {
+                    st.head = tag.items[1][16u64..].clone()
+                }
+            }
+            _ => {
+                if tag.items[0].starts_with("refs/heads/") {
+                    st.branches.insert(tag.items[0][11u64..].clone(), tag.items[1].clone())
+                } else if tag.items[0].starts_with("refs/tags/") {
+                    st.tags.insert(tag.items[0][10u64..].clone(), tag.items[1].clone())
+                }
+            }
+        }
+    }
+    st
+}
+
+pub fn RepositoryState.to_event(st: RepositoryState, created_at: nostr.Timestamp) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.KindRepositoryState
+    evt.created_at = created_at
+    evt.tags.items.push(nostr.Tag { items: ["d", st.id.clone()] })
+    for branch in st.branches.keys_view() {
+        let commit = st.branches.get_cloned(branch) ?? ""
+        evt.tags.items.push(nostr.Tag { items: ["refs/heads/${branch}", commit] })
+    }
+    for tag_name in st.tags.keys_view() {
+        let commit = st.tags.get_cloned(tag_name) ?? ""
+        evt.tags.items.push(nostr.Tag { items: ["refs/tags/${tag_name}", commit] })
+    }
+    if st.head != "" {
+        evt.tags.items.push(nostr.Tag { items: ["HEAD", "ref: refs/heads/${st.head}"] })
+    }
+    evt
+}
+
+pub fn RepositoryState.string(st: RepositoryState) -> str {
+    "RepositoryState{ID: ${st.id}, HEAD: ${st.head}, Tags: {${map_entries(st.tags)}}, Branches: {${map_entries(st.branches)}}}"
+}
+
+priv fn map_entries(m: Map<str, str>) -> str {
+    let out = ""
+    let first = true
+    for k in m.keys_view() {
+        if first {
+            first = false
+        } else {
+            out.push(" ")
+        }
+        out.push("${k}:${m.get_cloned(k) ?? ""}")
+    }
+    out
+}

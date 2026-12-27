@@ -1,0 +1,153 @@
+// NIP-34 git repository announcements. Ported from
+// ../nostr/nip34/repository.go.
+namespace nostr.nip34
+
+/// A parsed kind-30617 repository announcement.
+@derive(Eq)
+pub struct Repository {
+    pub event: nostr.Event,
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub web: Vec<str>,
+    pub clone: Vec<str>,
+    pub relays: Vec<str>,
+    pub earliest_unique_commit_id: str,
+    pub maintainers: Vec<nostr.PubKey>,
+}
+
+pub fn parse_repository(event: nostr.Event) -> Repository needs { nostr.Shim } {
+    let repo = Repository {
+        event: event.clone(),
+        id: "",
+        name: "",
+        description: "",
+        web: [],
+        clone: [],
+        relays: [],
+        earliest_unique_commit_id: "",
+        maintainers: [],
+    }
+    for tag in event.tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        match tag.items[0].clone() {
+            "d" => { repo.id = tag.items[1].clone() },
+            "name" => { repo.name = tag.items[1].clone() },
+            "description" => { repo.description = tag.items[1].clone() },
+            "web" => {
+                for v in tag.items.slice(1u64, tag.items.len()) {
+                    repo.web.push(v.clone())
+                }
+            }
+            "clone" => {
+                for v in tag.items.slice(1u64, tag.items.len()) {
+                    repo.clone.push(v.clone())
+                }
+            }
+            "relays" => {
+                for v in tag.items.slice(1u64, tag.items.len()) {
+                    repo.relays.push(v.clone())
+                }
+            }
+            "r" => { repo.earliest_unique_commit_id = tag.items[1].clone() },
+            "maintainers" => {
+                for pkh in tag.items.slice(1u64, tag.items.len()) {
+                    let pk_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(pkh)?) } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    if pk_opt is .Some(pk) {
+                        repo.maintainers.push(pk)
+                    }
+                }
+            }
+            _ => {},
+        }
+    }
+    repo
+}
+
+pub fn Repository.to_event(repo: Repository, created_at: nostr.Timestamp) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.KindRepositoryAnnouncement
+    evt.created_at = created_at
+    evt.tags.items.push(nostr.Tag { items: ["d", repo.id.clone()] })
+    if repo.name != "" {
+        evt.tags.items.push(nostr.Tag { items: ["name", repo.name.clone()] })
+    }
+    if repo.description != "" {
+        evt.tags.items.push(nostr.Tag { items: ["description", repo.description.clone()] })
+    }
+    if repo.earliest_unique_commit_id != "" {
+        evt.tags.items.push(nostr.Tag { items: ["r", repo.earliest_unique_commit_id.clone(), "euc"] })
+    }
+    if !repo.maintainers.is_empty() {
+        let items: Vec<str> = ["maintainers"]
+        for pk in repo.maintainers {
+            items.push(pk.hex())
+        }
+        evt.tags.items.push(nostr.Tag { items })
+    }
+    if !repo.web.is_empty() {
+        let items: Vec<str> = ["web"]
+        for w in repo.web {
+            items.push(w.clone())
+        }
+        evt.tags.items.push(nostr.Tag { items })
+    }
+    if !repo.clone.is_empty() {
+        let items: Vec<str> = ["clone"]
+        for c in repo.clone {
+            items.push(c.clone())
+        }
+        evt.tags.items.push(nostr.Tag { items })
+    }
+    if !repo.relays.is_empty() {
+        let items: Vec<str> = ["relays"]
+        for r in repo.relays {
+            items.push(r.clone())
+        }
+        evt.tags.items.push(nostr.Tag { items })
+    }
+    evt
+}
+
+pub fn Repository.string(repo: Repository) -> str {
+    "Repository{ID: ${repo.id}, Name: ${repo.name}, Description: ${repo.description}, Web: [${join_strs(repo.web, " ")}], Clone: [${join_strs(repo.clone, " ")}], Relays: [${join_strs(repo.relays, " ")}], EarliestUniqueCommitID: ${repo.earliest_unique_commit_id}, Maintainers: [${join_pubkeys(repo.maintainers)}]}"
+}
+
+priv fn join_strs(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for p in parts {
+        if first {
+            first = false
+        } else {
+            out.push(sep.clone())
+        }
+        out.push(p.clone())
+    }
+    out
+}
+
+priv fn join_pubkeys(pks: Vec<nostr.PubKey>) -> str {
+    let out = ""
+    let first = true
+    for pk in pks {
+        if first {
+            first = false
+        } else {
+            out.push(" ")
+        }
+        out.push(pk.hex())
+    }
+    out
+}
+
+pub fn Repository.equals(repo: Repository, other: Repository) -> bool {
+    repo.id == other.id && repo.name == other.name && repo.description == other.description
+        && repo.earliest_unique_commit_id == other.earliest_unique_commit_id
+        && repo.web == other.web && repo.clone == other.clone && repo.relays == other.relays
+        && repo.maintainers == other.maintainers
+}

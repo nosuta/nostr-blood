@@ -1,0 +1,25 @@
+// NormalizeIdentifier vectors from ../nostr/nip54/nip54_test.go; the HTML
+// tests cover the implemented djot subset (see nip54.blood header).
+namespace nostr.nip54
+
+test "normalize identifier" {
+    assert normalize_identifier(" hello  ") == "hello"
+    assert normalize_identifier("Goodbye") == "goodbye"
+    assert normalize_identifier("the long and winding road / that leads to your door") == "the-long-and-winding-road-that-leads-to-your-door"
+    assert normalize_identifier("it's 平仮名") == "it-s-平仮名"
+    assert normalize_identifier("ÅΩ") == "åω"
+}
+
+test "article html subset" {
+    assert article_as_html("Hello world") == "<p>Hello world</p>"
+    assert article_as_html("# Title") == "<h1 id=\"Title\">Title</h1>"
+    assert article_as_html("*Hello* _world_") == "<p><strong>Hello</strong> <em>world</em></p>"
+    assert article_as_html("[My link text](http://example.com)") == "<p><a href=\"http://example.com\">My link text</a></p>"
+    assert article_as_html("![picture of a cat](cat.jpg)") == "<p><img alt=\"picture of a cat\" src=\"cat.jpg\"></p>"
+    assert article_as_html("<https://pandoc.org/lua-filters>") == "<p><a href=\"https://pandoc.org/lua-filters\">https://pandoc.org/lua-filters</a></p>"
+    assert article_as_html("- one\n- two") == "<ul>\n<li>one</li>\n<li>two</li>\n</ul>"
+    assert article_as_html("> quoted") == "<blockquote>\n<p>quoted</p>\n</blockquote>"
+    assert article_as_html("`code`") == "<p><code>code</code></p>"
+    assert article_as_html("H~2~O") == "<p>H<sub>2</sub>O</p>"
+    assert article_as_html("57--33 oxen---and no sheep...") == "<p>57&ndash;33 oxen&mdash;and no sheep&hellip;</p>"
+}

@@ -1,0 +1,10 @@
+namespace nostr.nip31
+
+test "get alt" {
+    let evt = nostr.Event {
+        tags: nostr.Tags { items: [nostr.Tag { items: ["alt", "a cat"] }] },
+        ..nostr.Event.new()
+    }
+    assert get_alt(evt) == "a cat"
+    assert get_alt(nostr.Event.new()) == ""
+}

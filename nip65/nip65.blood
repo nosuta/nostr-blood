@@ -1,0 +1,30 @@
+// NIP-65 relay lists. Ported from ../nostr/nip65/nip65.go.
+namespace nostr.nip65
+
+/// Parse a kind-10002 relay list into (read relays, write relays),
+/// normalized, skipping invalid relay URLs (markers: "" = both).
+pub fn parse_relay_list(event: nostr.Event) -> (Vec<str>, Vec<str>) {
+    let read_relays: Vec<str> = []
+    let write_relays: Vec<str> = []
+    for tag in event.tags.find_all("r") {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        let relay_url = tag.items[1].clone()
+        if !nostr.is_valid_relay_url(relay_url.clone()) {
+            continue
+        }
+        let normalized = nostr.normalize_url(relay_url)
+        let marker = ""
+        if tag.items.len() > 2u64 {
+            marker = tag.items[2].clone()
+        }
+        if marker == "" || marker == "read" {
+            read_relays.push(normalized.clone())
+        }
+        if marker == "" || marker == "write" {
+            write_relays.push(normalized)
+        }
+    }
+    (read_relays, write_relays)
+}

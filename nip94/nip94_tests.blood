@@ -1,0 +1,32 @@
+namespace nostr.nip94
+
+test "parse file metadata quirks" {
+    let evt = nostr.Event {
+        kind: nostr.KindFileMetadata,
+        tags: nostr.Tags {
+            items: [
+                nostr.Tag { items: ["url", "https://example.com/f.jpg"] },
+                nostr.Tag { items: ["m", "image/jpeg"] },
+                nostr.Tag { items: ["x", "abc123"] },
+                nostr.Tag { items: ["size", "4242"] },
+                nostr.Tag { items: ["thumb", "https://example.com/thumb.jpg"] },
+                nostr.Tag { items: ["summary", "a file"] },
+            ],
+        },
+        ..nostr.Event.new()
+    }
+    let fm = parse_file_metadata(evt)
+    assert fm.url == "https://example.com/f.jpg"
+    assert fm.m == ""
+    assert fm.image == "https://example.com/thumb.jpg"
+    assert fm.thumb == ""
+    assert fm.x == "abc123"
+    assert !fm.is_image()
+    assert fm.display_image() == "https://example.com/thumb.jpg"
+    let manual = FileMetadata { m: "image/png", url: "https://example.com/x.png", ..FileMetadata.new() }
+    assert manual.is_image()
+    assert manual.display_image() == "https://example.com/x.png"
+    let tags = fm.to_tags()
+    assert tags.items.len() == 5u64
+    assert tags.items[0].items == ["url", "https://example.com/f.jpg"]
+}

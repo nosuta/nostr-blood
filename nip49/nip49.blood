@@ -187,7 +187,7 @@ priv fn hchacha20(key: [u8; 32], nonce16: [u8; 16]) -> [u8; 32] {
 // --- NFKC normalization (restricted tables, see normalize_data.blood) ---
 
 /// NFKC-normalize `s` and return its UTF-8 bytes.
-priv fn normalize_nfkc(s: str) -> Vec<u8> {
+pub fn normalize_nfkc(s: str) -> Vec<u8> {
     let decomposed: Vec<u32> = []
     for cp in s.chars() {
         decompose_into(cp, mut decomposed)

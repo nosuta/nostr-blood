@@ -1,0 +1,75 @@
+// NIP-10 thread root / immediate parent pointers. Ported from
+// ../nostr/nip10/nip10.go. Parse failures yield zero pointers, as in Go
+// (errors ignored at these call sites).
+namespace nostr.nip10
+
+/// The thread root pointer: the e-tag marked "root", else the first e-tag.
+pub fn get_thread_root(tags: nostr.Tags) -> Option<nostr.Pointer> needs { nostr.Shim } {
+    for tag in tags.items {
+        if tag.items.len() >= 4u64 && tag.items[0] == "e" && tag.items[3] == "root" {
+            return .Some(nostr.Pointer.Event(event_pointer_or_zero(tag)))
+        }
+    }
+    match tags.find("e") {
+        .Some(first) => .Some(nostr.Pointer.Event(event_pointer_or_zero(first))),
+        .None => .None,
+    }
+}
+
+/// The immediate parent pointer: the tag marked "reply" if any, else the
+/// last e/a tag (mention-marked tags do not count as fallback).
+pub fn get_immediate_parent(tags: nostr.Tags) -> Option<nostr.Pointer> needs { nostr.Shim } {
+    let parent: Option<nostr.Tag> = .None
+    let last: Option<nostr.Tag> = .None
+    for tag in tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        if tag.items[0] != "e" && tag.items[0] != "a" {
+            continue
+        }
+        if tag.items.len() >= 4u64 {
+            if tag.items[3] == "reply" {
+                parent = .Some(tag.clone())
+                break
+            }
+            if tag.items[3] == "mention" {
+                continue
+            }
+        }
+        last = .Some(tag.clone())
+    }
+    match parent {
+        .Some(tag) => {
+            if tag.items[0] == "e" {
+                .Some(nostr.Pointer.Event(event_pointer_or_zero(tag)))
+            } else {
+                .Some(nostr.Pointer.Entity(entity_pointer_or_zero(tag)))
+            }
+        }
+        .None => {
+            match last {
+                .Some(tag) => {
+                    if tag.items[0] == "e" {
+                        .Some(nostr.Pointer.Event(event_pointer_or_zero(tag)))
+                    } else {
+                        .Some(nostr.Pointer.Entity(entity_pointer_or_zero(tag)))
+                    }
+                }
+                .None => .None,
+            }
+        }
+    }
+}
+
+priv fn event_pointer_or_zero(tag: nostr.Tag) -> nostr.EventPointer needs { nostr.Shim } {
+    try { nostr.event_pointer_from_tag(tag)? } catch {
+        std.Malformed { .. } => nostr.EventPointer.new(nostr.ZeroID),
+    }
+}
+
+priv fn entity_pointer_or_zero(tag: nostr.Tag) -> nostr.EntityPointer needs { nostr.Shim } {
+    try { nostr.entity_pointer_from_tag(tag)? } catch {
+        std.Malformed { .. } => nostr.EntityPointer { pubkey: nostr.ZeroPK, kind: nostr.ZeroKind, identifier: "", relays: [] },
+    }
+}

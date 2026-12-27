@@ -1,0 +1,55 @@
+// Ported from ../nostr/nip27/blocks_test.go.
+namespace nostr.nip27
+
+test "parse blocks nostr uris" {
+    provide { nostr.Shim } {
+        let content = "hello, nostr:nprofile1qqsvc6ulagpn7kwrcwdqgp797xl7usumqa6s3kgcelwq6m75x8fe8yc5usxdg wrote nostr:nevent1qqsvc6ulagpn7kwrcwdqgp797xl7usumqa6s3kgcelwq6m75x8fe8ychxp5v4!"
+        let blocks = parse(content)
+        assert blocks.len() == 5u64
+        assert blocks[0].text == "hello, "
+        assert blocks[0].start == 0u64
+        assert blocks[0].pointer is .None
+        assert blocks[1].start == 7u64
+        match blocks[1].pointer.clone() {
+            .Some(.Profile(pp)) => { assert pp.pubkey == nostr.PubKey.must_from_hex("cc6b9fea033f59c3c39a0407c5f1bfee439b077508d918cfdc0d6fd431d39393") },
+            _ => { assert false },
+        }
+        assert blocks[2].text == " wrote "
+        assert blocks[2].start == 83u64
+        match blocks[3].pointer.clone() {
+            .Some(.Event(ep)) => { assert ep.id == nostr.ID.must_from_hex("cc6b9fea033f59c3c39a0407c5f1bfee439b077508d918cfdc0d6fd431d39393") },
+            _ => { assert false },
+        }
+        assert blocks[4].text == "!"
+        assert blocks[4].start == 164u64
+    }
+}
+
+test "parse blocks urls" {
+    let content = ":wss://oa.ao; this was a relay and now here's a video -> https://videos.com/video.mp4! and some music: http://music.com/song.mp3\nand a regular link: https://regular.com/page?ok=true. and now a broken link: https://kjxkxk and a broken nostr ref: nostr:nevent1qqsr0f9w78uyy09qwmjt0kv63j4l7sxahq33725lqyyp79whlfjurwspz4mhxue69uhh56nzv34hxcfwv9ehw6nyddhq0ag9xg and a fake nostr ref: nostr:llll ok but finally https://ok.com!"
+    let blocks = parse(content)
+    assert blocks.len() == 11u64
+    assert blocks[0].text == ":"
+    assert blocks[1].text == "wss://oa.ao"
+    assert blocks[1].start == 1u64
+    match blocks[1].pointer.clone() {
+        .Some(.External(ep)) => { assert ep.thing == "wss://oa.ao" },
+        _ => { assert false },
+    }
+    assert blocks[3].text == "https://videos.com/video.mp4"
+    assert blocks[3].start == 57u64
+    assert blocks[5].text == "http://music.com/song.mp3"
+    assert blocks[7].text == "https://regular.com/page?ok=true"
+    assert blocks[9].text == "https://ok.com"
+    assert blocks[9].start == 405u64
+    assert blocks[10].text == "!"
+    assert blocks[10].start == 419u64
+}
+
+test "parse blocks simple url" {
+    let blocks = parse("go to https://ok.com/ now")
+    assert blocks.len() == 3u64
+    assert blocks[1].text == "https://ok.com/"
+    assert blocks[1].start == 6u64
+    assert blocks[2].text == " now"
+}

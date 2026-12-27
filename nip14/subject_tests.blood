@@ -1,0 +1,8 @@
+namespace nostr.nip14
+
+test "get subject" {
+    let tags = nostr.Tags { items: [nostr.Tag { items: ["subject", "hello"] }, nostr.Tag { items: ["subject", "second"] }] }
+    assert get_subject(tags) == "hello"
+    assert get_subject(nostr.Tags { items: [] }) == ""
+    assert get_subject(nostr.Tags { items: [nostr.Tag { items: ["subject"] }] }) == ""
+}

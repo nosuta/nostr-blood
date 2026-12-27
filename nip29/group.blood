@@ -1,0 +1,458 @@
+// NIP-29 simple groups: addresses, group state, metadata/admins/members/
+// roles/livekit events. Ported from ../nostr/nip29/group.go + utils.go.
+namespace nostr.nip29
+
+/// A group address: a relay URL and a group id (Go `GroupAddress`).
+@derive(Eq)
+pub struct GroupAddress {
+    pub relay: str,
+    pub id: str,
+}
+
+pub fn GroupAddress.string(gid: GroupAddress) -> str {
+    "${host_of(gid.relay)}'${gid.id}"
+}
+
+pub fn GroupAddress.is_valid(gid: GroupAddress) -> bool {
+    gid.relay != "" && gid.id != ""
+}
+
+pub fn GroupAddress.equals(gid: GroupAddress, other: GroupAddress) -> bool {
+    gid.relay == other.relay && gid.id == other.id
+}
+
+/// Parse "<relay>'<id>" (Go `ParseGroupAddress`; the relay part is
+/// normalized, so a bare hostname gains a wss:// scheme).
+pub fn parse_group_address(raw: str) -> GroupAddress fails { Nip29Error } {
+    let parts = raw.split("'")
+    if parts.len() != 2u64 {
+        fail Nip29Error.InvalidGroupAddress
+    }
+    GroupAddress { relay: nostr.normalize_url(parts[0].clone()), id: parts[1].clone() }
+}
+
+priv fn host_of(url: str) -> str {
+    let rest = match find_substr(url.clone(), "://") {
+        .Some(i) => url[i + 3u64..].clone(),
+        .None => url.clone(),
+    }
+    let b: [u8] = rest
+    let end = b.len()
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 47u8 || c == 58u8 || c == 63u8 || c == 35u8 {
+            if i < end {
+                end = i
+            }
+        }
+        i += 1u64
+    }
+    rest[0..end].clone()
+}
+
+priv fn find_substr(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// A named role (Go `Role`).
+@derive(Eq)
+pub struct Role {
+    pub name: str,
+    pub description: str,
+}
+
+/// NIP-29 failures.
+pub enum Nip29Error {
+    InvalidGroupAddress,
+    WrongKind { expected: u16, got: u16 },
+    StaleEvent,
+    InvalidPubKeyTag,
+    MissingPTags,
+    InvalidKindValue,
+    MissingMetadataTags,
+    InvalidEventId,
+    MissingETag,
+    MissingCodeTags,
+    TooManyCodeTags,
+    UnsupportedKind { got: u16 },
+}
+
+/// Group state (Go `Group`). Field names carry an `is_`/`has_` prefix
+/// where Go's bare adjectives would collide with Blood keywords.
+@derive(Eq)
+pub struct Group {
+    pub address: GroupAddress,
+    pub name: str,
+    pub picture: str,
+    pub about: str,
+    pub members: Map<nostr.PubKey, Vec<Role>>,
+    pub livekit_participants: Vec<nostr.PubKey>,
+    pub is_private: bool,
+    pub is_restricted: bool,
+    pub is_closed: bool,
+    pub is_hidden: bool,
+    pub has_livekit: bool,
+    pub supported_kinds: Option<Vec<nostr.Kind>>,
+    pub roles: Vec<Role>,
+    pub invite_codes: Vec<str>,
+    pub last_metadata_update: nostr.Timestamp,
+    pub last_admins_update: nostr.Timestamp,
+    pub last_members_update: nostr.Timestamp,
+    pub last_roles_update: nostr.Timestamp,
+    pub last_livekit_participants_update: nostr.Timestamp,
+}
+
+/// Create a group from "<host>'<id>" (Go `NewGroup`).
+pub fn new_group(gadstr: str) -> Group fails { Nip29Error } {
+    let gad = parse_group_address(gadstr)?
+    let gad_id = gad.id.clone()
+    Group {
+        address: gad,
+        name: gad_id,
+        picture: "",
+        about: "",
+        members: Map.new(),
+        livekit_participants: [],
+        is_private: false,
+        is_restricted: false,
+        is_closed: false,
+        is_hidden: false,
+        has_livekit: false,
+        supported_kinds: .None,
+        roles: [],
+        invite_codes: [],
+        last_metadata_update: nostr.Timestamp { secs: 0i64 },
+        last_admins_update: nostr.Timestamp { secs: 0i64 },
+        last_members_update: nostr.Timestamp { secs: 0i64 },
+        last_roles_update: nostr.Timestamp { secs: 0i64 },
+        last_livekit_participants_update: nostr.Timestamp { secs: 0i64 },
+    }
+}
+
+/// Create a group from its metadata event (Go `NewGroupFromMetadataEvent`).
+pub fn new_group_from_metadata_event(relay_url: str, evt: nostr.Event) -> Group fails { Nip29Error } {
+    let group = Group {
+        address: GroupAddress { relay: relay_url.clone(), id: evt.tags.get_d() },
+        name: evt.tags.get_d(),
+        picture: "",
+        about: "",
+        members: Map.new(),
+        livekit_participants: [],
+        is_private: false,
+        is_restricted: false,
+        is_closed: false,
+        is_hidden: false,
+        has_livekit: false,
+        supported_kinds: .None,
+        roles: [],
+        invite_codes: [],
+        last_metadata_update: nostr.Timestamp { secs: 0i64 },
+        last_admins_update: nostr.Timestamp { secs: 0i64 },
+        last_members_update: nostr.Timestamp { secs: 0i64 },
+        last_roles_update: nostr.Timestamp { secs: 0i64 },
+        last_livekit_participants_update: nostr.Timestamp { secs: 0i64 },
+    }
+    group.merge_in_metadata_event(evt)?
+    group
+}
+
+pub fn Group.get_role_by_name(group: Group, name: str) -> Role {
+    for role in group.roles {
+        if role.name == name {
+            return role.clone()
+        }
+    }
+    Role { name: name.clone(), description: "" }
+}
+
+pub fn Group.to_metadata_event(group: Group) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.KindSimpleGroupMetadata
+    evt.created_at = group.last_metadata_update
+    evt.tags.items.push(nostr.Tag { items: ["d", group.address.id.clone()] })
+    if group.name != "" {
+        evt.tags.items.push(nostr.Tag { items: ["name", group.name.clone()] })
+    }
+    if group.about != "" {
+        evt.tags.items.push(nostr.Tag { items: ["about", group.about.clone()] })
+    }
+    if group.picture != "" {
+        evt.tags.items.push(nostr.Tag { items: ["picture", group.picture.clone()] })
+    }
+    if group.is_private {
+        evt.tags.items.push(nostr.Tag { items: ["private"] })
+    }
+    if group.is_restricted {
+        evt.tags.items.push(nostr.Tag { items: ["restricted"] })
+    }
+    if group.is_hidden {
+        evt.tags.items.push(nostr.Tag { items: ["hidden"] })
+    }
+    if group.is_closed {
+        evt.tags.items.push(nostr.Tag { items: ["closed"] })
+    }
+    if group.has_livekit {
+        evt.tags.items.push(nostr.Tag { items: ["livekit"] })
+    }
+    if group.supported_kinds is .Some(kinds) {
+        let tag_items: Vec<str> = ["supported_kinds"]
+        for k in kinds {
+            tag_items.push("${k.v}")
+        }
+        evt.tags.items.push(nostr.Tag { items: tag_items })
+    }
+    evt
+}
+
+pub fn Group.to_admins_event(group: Group) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.KindSimpleGroupAdmins
+    evt.created_at = group.last_admins_update
+    evt.tags.items.push(nostr.Tag { items: ["d", group.address.id.clone()] })
+    for member in group.members.keys_view() {
+        let roles = group.members.get_cloned(member) ?? []
+        if roles.is_empty() {
+            continue
+        }
+        let tag_items: Vec<str> = ["p", member.hex()]
+        for role in roles {
+            tag_items.push(role.name.clone())
+        }
+        evt.tags.items.push(nostr.Tag { items: tag_items })
+    }
+    evt
+}
+
+pub fn Group.to_members_event(group: Group) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.KindSimpleGroupMembers
+    evt.created_at = group.last_members_update
+    evt.tags.items.push(nostr.Tag { items: ["d", group.address.id.clone()] })
+    for member in group.members.keys_view() {
+        evt.tags.items.push(nostr.Tag { items: ["p", member.hex()] })
+    }
+    evt
+}
+
+pub fn Group.to_roles_event(group: Group) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.KindSimpleGroupRoles
+    evt.created_at = group.last_roles_update
+    evt.tags.items.push(nostr.Tag { items: ["d", group.address.id.clone()] })
+    for role in group.roles {
+        evt.tags.items.push(nostr.Tag { items: ["role", role.name.clone(), role.description.clone()] })
+    }
+    evt
+}
+
+pub fn Group.to_livekit_participants_event(group: Group) -> nostr.Event {
+    let evt = nostr.Event.new()
+    evt.kind = nostr.KindSimpleGroupLiveKitParticipants
+    evt.created_at = group.last_livekit_participants_update
+    evt.tags.items.push(nostr.Tag { items: ["d", group.address.id.clone()] })
+    for member in group.livekit_participants {
+        evt.tags.items.push(nostr.Tag { items: ["participant", member.hex()] })
+    }
+    evt
+}
+
+pub fn Group.merge_in_metadata_event(mut group: Group, evt: nostr.Event) -> () fails { Nip29Error } {
+    if evt.kind != nostr.KindSimpleGroupMetadata {
+        fail Nip29Error.WrongKind { expected: 39000u16, got: evt.kind.v }
+    }
+    if evt.created_at.secs < group.last_metadata_update.secs {
+        fail Nip29Error.StaleEvent
+    }
+    group.last_metadata_update = evt.created_at
+    group.name = group.address.id.clone()
+    for tag in evt.tags.items {
+        if tag.items.len() >= 1u64 {
+            match tag.items[0].clone() {
+                "private" => { group.is_private = true },
+                "restricted" => { group.is_restricted = true },
+                "closed" => { group.is_closed = true },
+                "hidden" => { group.is_hidden = true },
+                "livekit" => { group.has_livekit = true },
+                "supported_kinds" => {
+                    let kinds: Vec<nostr.Kind> = []
+                    for raw in tag.items.slice(1u64, tag.items.len()) {
+                        let parsed = try { std.num.parse_i64(raw)? } catch {
+                            std.Malformed { .. } => continue,
+                            std.Overflow { .. } => continue,
+                        }
+                        kinds.push(nostr.Kind.wrap_i64(parsed))
+                    }
+                    group.supported_kinds = .Some(kinds)
+                }
+                "name" => {
+                    if tag.items.len() >= 2u64 { group.name = tag.items[1].clone() }
+                }
+                "about" => {
+                    if tag.items.len() >= 2u64 { group.about = tag.items[1].clone() }
+                }
+                "picture" => {
+                    if tag.items.len() >= 2u64 { group.picture = tag.items[1].clone() }
+                }
+                _ => {},
+            }
+        }
+    }
+}
+
+pub fn Group.merge_in_admins_event(mut group: Group, evt: nostr.Event) -> () needs { nostr.Shim } fails { Nip29Error } {
+    if evt.kind != nostr.KindSimpleGroupAdmins {
+        fail Nip29Error.WrongKind { expected: 39001u16, got: evt.kind.v }
+    }
+    if evt.created_at.secs < group.last_admins_update.secs {
+        fail Nip29Error.StaleEvent
+    }
+    group.last_admins_update = evt.created_at
+    for tag in evt.tags.items {
+        if tag.items.len() < 3u64 {
+            continue
+        }
+        if tag.items[0] != "p" {
+            continue
+        }
+        let pk_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(tag.items[1])?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if pk_opt is .Some(member) {
+            let roles = group.members.get_cloned(member) ?? []
+            for role_name in tag.items.slice(2u64, tag.items.len()) {
+                roles.push(group.get_role_by_name(role_name))
+            }
+            group.members.insert(member, roles)
+        }
+    }
+}
+
+pub fn Group.merge_in_members_event(mut group: Group, evt: nostr.Event) -> () needs { nostr.Shim } fails { Nip29Error } {
+    if evt.kind != nostr.KindSimpleGroupMembers {
+        fail Nip29Error.WrongKind { expected: 39002u16, got: evt.kind.v }
+    }
+    if evt.created_at.secs < group.last_members_update.secs {
+        fail Nip29Error.StaleEvent
+    }
+    group.last_members_update = evt.created_at
+    for tag in evt.tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        if tag.items[0] != "p" {
+            continue
+        }
+        let pk_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(tag.items[1])?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if pk_opt is .Some(member) {
+            if !group.members.contains(member) {
+                group.members.insert(member, [])
+            }
+        }
+    }
+}
+
+pub fn Group.merge_in_roles_event(mut group: Group, evt: nostr.Event) -> () fails { Nip29Error } {
+    if evt.kind != nostr.KindSimpleGroupRoles {
+        fail Nip29Error.WrongKind { expected: 39003u16, got: evt.kind.v }
+    }
+    if evt.created_at.secs < group.last_roles_update.secs {
+        fail Nip29Error.StaleEvent
+    }
+    group.last_roles_update = evt.created_at
+    for tag in evt.tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        if tag.items[0] != "role" {
+            continue
+        }
+        let role_name = tag.items[1].clone()
+        let role_description = ""
+        if tag.items.len() >= 3u64 {
+            role_description = tag.items[2].clone()
+        }
+        let idx: i64 = -1i64
+        for i in 0..group.roles.len() {
+            if group.roles[i].name == role_name {
+                idx = i.to_i64()
+            }
+        }
+        if idx >= 0i64 {
+            group.roles[idx.to_u64()].description = role_description.clone()
+        } else {
+            group.roles.push(Role { name: role_name, description: role_description })
+        }
+    }
+}
+
+pub fn Group.merge_in_livekit_participants_event(mut group: Group, evt: nostr.Event) -> () needs { nostr.Shim } fails { Nip29Error } {
+    if evt.kind != nostr.KindSimpleGroupLiveKitParticipants {
+        fail Nip29Error.WrongKind { expected: 39004u16, got: evt.kind.v }
+    }
+    if evt.created_at.secs < group.last_livekit_participants_update.secs {
+        fail Nip29Error.StaleEvent
+    }
+    group.last_livekit_participants_update = evt.created_at
+    let participants: Vec<nostr.PubKey> = []
+    for tag in evt.tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        if tag.items[0] != "participant" {
+            continue
+        }
+        let pk_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(tag.items[1])?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if pk_opt is .Some(member) {
+            let dup = false
+            for existing in participants {
+                if existing == member {
+                    dup = true
+                }
+            }
+            if !dup {
+                participants.push(member)
+            }
+        }
+    }
+    group.livekit_participants = participants
+}
+
+/// The moderation event kinds (Go `ModerationEventKinds`).
+pub fn moderation_event_kinds() -> Vec<nostr.Kind> {
+    [
+        nostr.KindSimpleGroupPutUser,
+        nostr.KindSimpleGroupRemoveUser,
+        nostr.KindSimpleGroupEditMetadata,
+        nostr.KindSimpleGroupDeleteEvent,
+        nostr.KindSimpleGroupCreateGroup,
+        nostr.KindSimpleGroupDeleteGroup,
+        nostr.KindSimpleGroupCreateInvite,
+    ]
+}
+
+/// The metadata event kinds (Go `MetadataEventKinds`).
+pub fn metadata_event_kinds() -> Vec<nostr.Kind> {
+    [
+        nostr.KindSimpleGroupMetadata,
+        nostr.KindSimpleGroupAdmins,
+        nostr.KindSimpleGroupMembers,
+        nostr.KindSimpleGroupRoles,
+        nostr.KindSimpleGroupLiveKitParticipants,
+    ]
+}
+
+pub fn kind_range_includes(kinds: Vec<nostr.Kind>, kind: nostr.Kind) -> bool {
+    for k in kinds {
+        if k == kind {
+            return true
+        }
+    }
+    false
+}

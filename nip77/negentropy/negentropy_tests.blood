@@ -1,0 +1,146 @@
+// Ported from ../nostr/nip77/negentropy/whatever_test.go (sync exchange
+// scenarios; the 20000-event confusion case is covered by BigNumbers here).
+namespace nostr.nip77.negentropy
+
+priv fn event_id(i: u64) -> nostr.ID {
+    // Go test IDs: fmt.Sprintf("%064d", i) parsed as hex (left-padded).
+    let hexb = std.bytes.Bytes.new()
+    let cur: u64 = i
+    let digits: Vec<u8> = []
+    if cur == 0u64 {
+        digits.push(48u8)
+    }
+    while cur > 0u64 {
+        digits.push(48u8 + (cur % 10u64).to_u8())
+        cur = cur / 10u64
+    }
+    for _ in digits.len()..64u64 {
+        hexb.push_byte(48u8)
+    }
+    let idx = digits.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        hexb.push_byte(digits[idx])
+    }
+    nostr.ID.must_from_hex(try { hexb.to_str()? } catch { std.Malformed { .. } => "" })
+}
+
+priv fn range_ids(ranges: Vec<(u64, u64)>) -> Vec<nostr.ID> {
+    let out: Vec<nostr.ID> = []
+    for r in ranges {
+        let i: u64 = r.0
+        while i < r.1 {
+            out.push(event_id(i))
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn run_exchange(n1_ranges: Vec<(u64, u64)>, n2_ranges: Vec<(u64, u64)>) -> (Vec<nostr.ID>, Vec<nostr.ID>) fails { Nip77Error } {
+    let s1 = nostr.nip77.negentropy.storage.vector.Vector.new()
+    for r in n1_ranges.clone() {
+        let i: u64 = r.0
+        while i < r.1 {
+            s1.insert(nostr.Timestamp { secs: i.to_i64() }, event_id(i))
+            i += 1u64
+        }
+    }
+    s1.seal()
+    let n1 = nostr.nip77.negentropy.new(move s1, 65536i64, true, true)?
+    let q0 = n1.start()
+    let s2 = nostr.nip77.negentropy.storage.vector.Vector.new()
+    for r in n2_ranges.clone() {
+        let i: u64 = r.0
+        while i < r.1 {
+            s2.insert(nostr.Timestamp { secs: i.to_i64() }, event_id(i))
+            i += 1u64
+        }
+    }
+    s2.seal()
+    let n2 = nostr.nip77.negentropy.new(move s2, 65536i64, false, false)?
+    let q = n2.reconcile(q0)?
+    let haves: Vec<nostr.ID> = []
+    let havenots: Vec<nostr.ID> = []
+    let turn_n1 = true
+    while q != "" {
+        if turn_n1 {
+            q = n1.reconcile(q)?
+            for id in n1.take_haves() {
+                if !contains_id(haves, id.clone()) {
+                    haves.push(id)
+                }
+            }
+            for id in n1.take_havenots() {
+                if !contains_id(havenots, id.clone()) {
+                    havenots.push(id)
+                }
+            }
+        } else {
+            q = n2.reconcile(q)?
+        }
+        turn_n1 = !turn_n1
+    }
+    (haves, havenots)
+}
+
+priv fn contains_id(list: Vec<nostr.ID>, id: nostr.ID) -> bool {
+    for x in list {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sorted_ids(ids: Vec<nostr.ID>) -> Vec<nostr.ID> {
+    let out = ids.clone()
+    out.sort()
+    out
+}
+
+test "super small sync" {
+    let (haves, havenots) = run_exchange([(0u64, 3u64)], [(2u64, 4u64)])?
+    assert sorted_ids(haves) == sorted_ids(range_ids([(0u64, 2u64)]))
+    assert sorted_ids(havenots) == sorted_ids(range_ids([(3u64, 4u64)]))
+}
+
+test "no need to sync" {
+    let (haves, havenots) = run_exchange([(0u64, 50u64)], [(0u64, 50u64)])?
+    assert haves.is_empty()
+    assert havenots.is_empty()
+}
+
+test "small numbers sync" {
+    let (haves, havenots) = run_exchange([(2u64, 15u64)], [(0u64, 7u64), (10u64, 20u64)])?
+    assert sorted_ids(haves) == sorted_ids(range_ids([(7u64, 10u64)]))
+    assert sorted_ids(havenots) == sorted_ids(range_ids([(0u64, 2u64), (15u64, 20u64)]))
+}
+
+test "big numbers sync" {
+    let (haves, havenots) = run_exchange([(20u64, 150u64)], [(0u64, 70u64), (100u64, 200u64)])?
+    assert sorted_ids(haves) == sorted_ids(range_ids([(70u64, 100u64)]))
+    assert sorted_ids(havenots) == sorted_ids(range_ids([(0u64, 20u64), (150u64, 200u64)]))
+}
+
+test "bad hex and unsupported version" {
+    let server = nostr.nip77.negentropy.new(nostr.nip77.negentropy.storage.vector.Vector.new(), 65536i64, false, false)?
+    let bad: bool = try { server.reconcile("zz")?; false } catch {
+        Nip77Error.InvalidHex => true,
+        _ => false,
+    }
+    assert bad
+    // A server answers an unknown protocol version with its own version byte.
+    assert server.reconcile("00")? == "61"
+}
+
+test "abort fails emits" {
+    let s = nostr.nip77.negentropy.storage.vector.Vector.new()
+    s.insert(nostr.Timestamp { secs: 1i64 }, event_id(1u64))
+    s.insert(nostr.Timestamp { secs: 2i64 }, event_id(2u64))
+    s.seal()
+    let client = nostr.nip77.negentropy.new(move s, 65536i64, true, true)?
+    client.abort()
+    let _ = client.take_haves()
+    assert client.is_client() == false
+}

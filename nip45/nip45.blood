@@ -1,0 +1,91 @@
+// NIP-45 count helpers: which pubkey offset a filter/event uses for its
+// HyperLogLog. Ported from ../nostr/nip45/hll_filter.go + hll_event.go.
+namespace nostr.nip45
+
+/// The 32nd hex nibble of a 64-char lowercase hex string, plus 8 (the
+/// deterministic HLL offset); -1 when not valid 32-byte hex.
+priv fn offset_for_hex(hex: str) -> i64 {
+    if !nostr.is_valid_32byte_hex(hex.clone()) {
+        return -1i64
+    }
+    let c = hex.byte(32u64)
+    let digit: i64 = if c >= 48u8 && c <= 57u8 {
+        (c - 48u8).to_i64()
+    } else if c >= 97u8 && c <= 102u8 {
+        (c - 97u8 + 10u8).to_i64()
+    } else {
+        return -1i64
+    }
+    digit + 8i64
+}
+
+/// The HLL pubkey offset for a filter, or -1 when ineligible.
+pub fn hyperloglog_pubkey_offset_for_filter(filter: nostr.Filter) -> i64 {
+    if filter.ids is .Some(_) || filter.since.secs != 0i64 || filter.until.secs != 0i64 || filter.authors is .Some(_) {
+        return -1i64
+    }
+    let kinds = match filter.kinds {
+        .Some(k) => k,
+        .None => return -1i64,
+    }
+    if kinds.len() != 1u64 || filter.search != "" {
+        return -1i64
+    }
+    let tags = match filter.tags {
+        .Some(t) => t,
+        .None => return -1i64,
+    }
+    if tags.entries.len() != 1u64 {
+        return -1i64
+    }
+    if tags.get("p") is .Some(ptags) {
+        if ptags.len() == 1u64 && kinds[0] == nostr.KindFollowList {
+            return offset_for_hex(ptags[0].clone())
+        }
+        return -1i64
+    }
+    if tags.get("e") is .Some(etags) {
+        if etags.len() == 1u64 && kinds[0] == nostr.KindReaction {
+            return offset_for_hex(etags[0].clone())
+        }
+        return -1i64
+    }
+    if tags.get("E") is .Some(etags2) {
+        if etags2.len() == 1u64 && kinds[0].v == 1111u16 {
+            return offset_for_hex(etags2[0].clone())
+        }
+        return -1i64
+    }
+    -1i64
+}
+
+/// (pubkey hex, HLL offset) pairs an event contributes, by kind
+/// (3: p tags; 7: last e tag; 1111: first E tag).
+pub fn hyperloglog_pubkey_offsets_for_event(event: nostr.Event) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    if event.kind == nostr.KindFollowList {
+        for tag in event.tags.items {
+            if tag.items.len() >= 2u64 && tag.items[0] == "p" {
+                let off = offset_for_hex(tag.items[1].clone())
+                if off >= 0i64 {
+                    out.push((tag.items[1].clone(), off))
+                }
+            }
+        }
+    } else if event.kind == nostr.KindReaction {
+        if event.tags.find_last("e") is .Some(tag) {
+            let off = offset_for_hex(tag.items[1].clone())
+            if off >= 0i64 {
+                out.push((tag.items[1].clone(), off))
+            }
+        }
+    } else if event.kind.v == 1111u16 {
+        if event.tags.find("E") is .Some(tag) {
+            let off = offset_for_hex(tag.items[1].clone())
+            if off >= 0i64 {
+                out.push((tag.items[1].clone(), off))
+            }
+        }
+    }
+    out
+}

@@ -195,6 +195,7 @@ pub enum Pointer {
     Profile(ProfilePointer),
     Event(EventPointer),
     Entity(EntityPointer),
+    External(nostr.nip73.ExternalPointer),
 }
 
 pub fn Pointer.matches_event(p: Pointer, evt: Event) -> bool {
@@ -202,6 +203,7 @@ pub fn Pointer.matches_event(p: Pointer, evt: Event) -> bool {
         .Profile(pp) => pp.matches_event(evt),
         .Event(ep) => ep.matches_event(evt),
         .Entity(ep) => ep.matches_event(evt),
+        .External(_) => false,
     }
 }
 
@@ -210,6 +212,7 @@ pub fn Pointer.as_tag(p: Pointer) -> Tag {
         .Profile(pp) => pp.as_tag(),
         .Event(ep) => ep.as_tag(),
         .Entity(ep) => ep.as_tag(),
+        .External(ep) => nostr.Tag { items: ["i", ep.thing.clone()] },
     }
 }
 
@@ -218,6 +221,7 @@ pub fn Pointer.as_filter(p: Pointer) -> Filter {
         .Profile(pp) => pp.as_filter(),
         .Event(ep) => ep.as_filter(),
         .Entity(ep) => ep.as_filter(),
+        .External(_) => Filter.new(),
     }
 }
 
@@ -226,5 +230,6 @@ pub fn Pointer.as_tag_reference(p: Pointer) -> str {
         .Profile(pp) => pp.as_tag_reference(),
         .Event(ep) => ep.as_tag_reference(),
         .Entity(ep) => ep.as_tag_reference(),
+        .External(ep) => ep.thing.clone(),
     }
 }

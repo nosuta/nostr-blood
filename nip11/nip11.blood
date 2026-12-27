@@ -1,0 +1,588 @@
+// NIP-11 relay information documents. Ported from ../nostr/nip11/.
+namespace nostr.nip11
+
+/// NIP-11 failures.
+@derive(Eq, Copy)
+pub enum Nip11Error {
+    InvalidUrl,
+    FetchFailed,
+    InvalidJson,
+}
+
+/// A supported_nips entry: the Go []any keeps JSON numbers and strings.
+@derive(Eq)
+pub enum SupportedNip {
+    Number(i64),
+    Text(str),
+}
+
+/// Relay limitation sub-document.
+@derive(Eq)
+pub struct RelayLimitationDocument {
+    pub max_message_length: i64,
+    pub max_subscriptions: i64,
+    pub max_limit: i64,
+    pub default_limit: i64,
+    pub max_subid_length: i64,
+    pub max_event_tags: i64,
+    pub max_content_length: i64,
+    pub min_pow_difficulty: i64,
+    pub created_at_lower_limit: i64,
+    pub created_at_upper_limit: i64,
+    pub auth_required: bool,
+    pub payment_required: bool,
+    pub restricted_writes: bool,
+}
+
+/// One admission/subscription fee entry.
+@derive(Eq)
+pub struct RelayFee {
+    pub amount: i64,
+    pub unit: str,
+    pub period: i64,
+}
+
+/// One publication fee entry.
+@derive(Eq)
+pub struct RelayPublicationFee {
+    pub kinds: Vec<i64>,
+    pub amount: i64,
+    pub unit: str,
+}
+
+/// Relay fees sub-document.
+@derive(Eq)
+pub struct RelayFeesDocument {
+    pub admission: Vec<RelayFee>,
+    pub subscription: Vec<RelayFee>,
+    pub publication: Vec<RelayPublicationFee>,
+}
+
+/// One retention rule.
+@derive(Eq)
+pub struct RelayRetentionDocument {
+    pub time: i64,
+    pub count: i64,
+    pub kinds: Vec<Vec<i64>>,
+}
+
+/// The relay information document (NIP-11).
+@derive(Eq)
+pub struct RelayInformationDocument {
+    pub url: str,
+    pub name: str,
+    pub description: str,
+    pub pubkey: Option<nostr.PubKey>,
+    pub self_pubkey: Option<nostr.PubKey>,
+    pub contact: str,
+    pub supported_nips: Vec<SupportedNip>,
+    pub software: str,
+    pub version: str,
+    pub limitation: Option<RelayLimitationDocument>,
+    pub relay_countries: Vec<str>,
+    pub language_tags: Vec<str>,
+    pub tags: Vec<str>,
+    pub posting_policy: str,
+    pub payments_url: str,
+    pub fees: Option<RelayFeesDocument>,
+    pub retention: Vec<RelayRetentionDocument>,
+    pub icon: str,
+    pub banner: str,
+    pub supported_grasps: Vec<str>,
+}
+
+pub fn RelayInformationDocument.new() -> RelayInformationDocument {
+    RelayInformationDocument {
+        url: "",
+        name: "",
+        description: "",
+        pubkey: .None,
+        self_pubkey: .None,
+        contact: "",
+        supported_nips: [],
+        software: "",
+        version: "",
+        limitation: .None,
+        relay_countries: [],
+        language_tags: [],
+        tags: [],
+        posting_policy: "",
+        payments_url: "",
+        fees: .None,
+        retention: [],
+        icon: "",
+        banner: "",
+        supported_grasps: [],
+    }
+}
+
+/// Add a supported NIP number if absent (Go `AddSupportedNIP`).
+pub fn RelayInformationDocument.add_supported_nip(mut info: RelayInformationDocument, number: i64) {
+    for n in info.supported_nips {
+        if n is .Number(v) {
+            if v == number {
+                return
+            }
+        }
+    }
+    info.supported_nips.push(nostr.nip11.SupportedNip.Number(number))
+}
+
+pub fn RelayInformationDocument.add_supported_nips(mut info: RelayInformationDocument, numbers: Vec<i64>) {
+    for n in numbers {
+        info.add_supported_nip(n)
+    }
+}
+
+priv fn parse_pubkey_field(text: str) -> nostr.PubKey needs { nostr.Shim } fails { Nip11Error } {
+    try { nostr.PubKey.from_hex_checked(text.clone())? } catch {
+        std.Malformed { .. } => fail Nip11Error.InvalidJson,
+    }
+}
+
+/// Parse a relay information document from JSON. Field types are lenient
+/// (wrong-typed values are skipped) except pubkey fields, which fail the
+/// parse when present but invalid — mirroring Go's UnmarshalJSON errors.
+pub fn parse_document(text: str) -> RelayInformationDocument needs { nostr.Shim } fails { Nip11Error } {
+    let doc = RelayInformationDocument.new()
+    let p = std.json.Pull.new(text)
+    try { parse_doc_pull(mut p, mut doc)? } catch {
+        std.json.Bad { .. } => fail Nip11Error.InvalidJson,
+        std.Malformed { .. } => fail Nip11Error.InvalidJson,
+        _ => ?,
+    }
+    doc
+}
+
+priv fn parse_doc_pull(mut p: std.json.Pull, mut doc: RelayInformationDocument) -> () needs { nostr.Shim } fails { std.json.Bad, std.Malformed, Nip11Error } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return
+    }
+    p.enter_object()?
+    loop {
+        let key = p.next_field_key()?
+        if key is .Some(raw) {
+            let k = std.json.key_str(raw)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                continue
+            }
+            match k {
+                "name" => { doc.name = opt_str(mut p)? },
+                "description" => { doc.description = opt_str(mut p)? },
+                "contact" => { doc.contact = opt_str(mut p)? },
+                "software" => { doc.software = opt_str(mut p)? },
+                "version" => { doc.version = opt_str(mut p)? },
+                "posting_policy" => { doc.posting_policy = opt_str(mut p)? },
+                "payments_url" => { doc.payments_url = opt_str(mut p)? },
+                "icon" => { doc.icon = opt_str(mut p)? },
+                "banner" => { doc.banner = opt_str(mut p)? },
+                "pubkey" => {
+                    if p.peek_kind()? is .Str {
+                        doc.pubkey = .Some(parse_pubkey_field(p.read_str()?)?)
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+                "self" => {
+                    if p.peek_kind()? is .Str {
+                        doc.self_pubkey = .Some(parse_pubkey_field(p.read_str()?)?)
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+                "supported_nips" => { doc.supported_nips = parse_supported_nips(mut p)? },
+                "supported_grasps" => { doc.supported_grasps = str_array(mut p)? },
+                "relay_countries" => { doc.relay_countries = str_array(mut p)? },
+                "language_tags" => { doc.language_tags = str_array(mut p)? },
+                "tags" => { doc.tags = str_array(mut p)? },
+                "limitation" => { doc.limitation = parse_limitation(mut p)? },
+                "fees" => { doc.fees = parse_fees(mut p)? },
+                "retention" => { doc.retention = parse_retention(mut p)? },
+                _ => { p.skip_value()? },
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn opt_str(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if p.peek_kind()? is .Str {
+        p.read_str()?
+    } else {
+        p.skip_value()?
+        ""
+    }
+}
+
+priv fn opt_i64(mut p: std.json.Pull) -> i64 fails { std.json.Bad } {
+    if p.peek_kind()? is .Number {
+        try { p.read_i64()? } catch {
+            std.json.Bad { .. } => {
+                p.skip_value()?
+                0i64
+            }
+        }
+    } else {
+        p.skip_value()?
+        0i64
+    }
+}
+
+priv fn opt_bool(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? is .Bool {
+        p.read_bool()?
+    } else {
+        p.skip_value()?
+        false
+    }
+}
+
+priv fn str_array(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if p.peek_kind()? is .Array {
+        p.enter_array()?
+        loop {
+            let e = p.next_elem_kind()?
+            if e is .Some(_) {
+                out.push(opt_str(mut p)?)
+            } else {
+                break
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    out
+}
+
+priv fn parse_supported_nips(mut p: std.json.Pull) -> Vec<SupportedNip> fails { std.json.Bad } {
+    let out: Vec<SupportedNip> = []
+    if p.peek_kind()? is .Array {
+        p.enter_array()?
+        loop {
+            let e = p.next_elem_kind()?
+            if e is .Some(_) {
+                match p.peek_kind()? {
+                    .Number => {
+                        let raw = std.text.from_utf8_lossy(p.read_raw()?)
+                        match try { Option.Some(std.num.parse_i64(raw.clone())?) } catch {
+                            std.Malformed { .. } => .None,
+                            std.Overflow { .. } => .None,
+                        } {
+                            .Some(n) => { out.push(nostr.nip11.SupportedNip.Number(n)) },
+                            .None => { out.push(nostr.nip11.SupportedNip.Text(raw)) },
+                        }
+                    }
+                    .Str => {
+                        out.push(nostr.nip11.SupportedNip.Text(p.read_str()?))
+                    }
+                    _ => {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                break
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    out
+}
+
+priv fn parse_limitation(mut p: std.json.Pull) -> Option<RelayLimitationDocument> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    if p.peek_kind()? is .Object {
+        let lim = RelayLimitationDocument {
+            max_message_length: 0i64,
+            max_subscriptions: 0i64,
+            max_limit: 0i64,
+            default_limit: 0i64,
+            max_subid_length: 0i64,
+            max_event_tags: 0i64,
+            max_content_length: 0i64,
+            min_pow_difficulty: 0i64,
+            created_at_lower_limit: 0i64,
+            created_at_upper_limit: 0i64,
+            auth_required: false,
+            payment_required: false,
+            restricted_writes: false,
+        }
+        p.enter_object()?
+        loop {
+            let key = p.next_field_key()?
+            if key is .Some(raw) {
+                let k = std.json.key_str(raw)?
+                if p.peek_kind()? is .Null {
+                    p.read_null()?
+                    continue
+                }
+                match k {
+                    "max_message_length" => { lim.max_message_length = opt_i64(mut p)? },
+                    "max_subscriptions" => { lim.max_subscriptions = opt_i64(mut p)? },
+                    "max_limit" => { lim.max_limit = opt_i64(mut p)? },
+                    "default_limit" => { lim.default_limit = opt_i64(mut p)? },
+                    "max_subid_length" => { lim.max_subid_length = opt_i64(mut p)? },
+                    "max_event_tags" => { lim.max_event_tags = opt_i64(mut p)? },
+                    "max_content_length" => { lim.max_content_length = opt_i64(mut p)? },
+                    "min_pow_difficulty" => { lim.min_pow_difficulty = opt_i64(mut p)? },
+                    "created_at_lower_limit" => { lim.created_at_lower_limit = opt_i64(mut p)? },
+                    "created_at_upper_limit" => { lim.created_at_upper_limit = opt_i64(mut p)? },
+                    "auth_required" => { lim.auth_required = opt_bool(mut p)? },
+                    "payment_required" => { lim.payment_required = opt_bool(mut p)? },
+                    "restricted_writes" => { lim.restricted_writes = opt_bool(mut p)? },
+                    _ => { p.skip_value()? },
+                }
+            } else {
+                break
+            }
+        }
+        .Some(lim)
+    } else {
+        p.skip_value()?
+        .None
+    }
+}
+
+priv fn parse_fees(mut p: std.json.Pull) -> Option<RelayFeesDocument> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    if p.peek_kind()? is .Object {
+        let fees = RelayFeesDocument { admission: [], subscription: [], publication: [] }
+        p.enter_object()?
+        loop {
+            let key = p.next_field_key()?
+            if key is .Some(raw) {
+                let k = std.json.key_str(raw)?
+                if p.peek_kind()? is .Null {
+                    p.read_null()?
+                    continue
+                }
+                match k {
+                    "admission" => { fees.admission = parse_fee_list(mut p)? },
+                    "subscription" => { fees.subscription = parse_fee_list(mut p)? },
+                    "publication" => { fees.publication = parse_publication_fees(mut p)? },
+                    _ => { p.skip_value()? },
+                }
+            } else {
+                break
+            }
+        }
+        .Some(fees)
+    } else {
+        p.skip_value()?
+        .None
+    }
+}
+
+priv fn parse_fee_list(mut p: std.json.Pull) -> Vec<RelayFee> fails { std.json.Bad } {
+    let out: Vec<RelayFee> = []
+    if p.peek_kind()? is .Array {
+        p.enter_array()?
+        loop {
+            let e = p.next_elem_kind()?
+            if e is .Some(_) {
+                if p.peek_kind()? is .Object {
+                    let fee = RelayFee { amount: 0i64, unit: "", period: 0i64 }
+                    p.enter_object()?
+                    loop {
+                        let key = p.next_field_key()?
+                        if key is .Some(raw) {
+                            let k = std.json.key_str(raw)?
+                            if p.peek_kind()? is .Null {
+                                p.read_null()?
+                                continue
+                            }
+                            match k {
+                                "amount" => { fee.amount = opt_i64(mut p)? },
+                                "unit" => { fee.unit = opt_str(mut p)? },
+                                "period" => { fee.period = opt_i64(mut p)? },
+                                _ => { p.skip_value()? },
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    out.push(fee)
+                } else {
+                    p.skip_value()?
+                }
+            } else {
+                break
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    out
+}
+
+priv fn parse_publication_fees(mut p: std.json.Pull) -> Vec<RelayPublicationFee> fails { std.json.Bad } {
+    let out: Vec<RelayPublicationFee> = []
+    if p.peek_kind()? is .Array {
+        p.enter_array()?
+        loop {
+            let e = p.next_elem_kind()?
+            if e is .Some(_) {
+                if p.peek_kind()? is .Object {
+                    let fee = RelayPublicationFee { kinds: [], amount: 0i64, unit: "" }
+                    p.enter_object()?
+                    loop {
+                        let key = p.next_field_key()?
+                        if key is .Some(raw) {
+                            let k = std.json.key_str(raw)?
+                            if p.peek_kind()? is .Null {
+                                p.read_null()?
+                                continue
+                            }
+                            match k {
+                                "kinds" => { fee.kinds = i64_array(mut p)? },
+                                "amount" => { fee.amount = opt_i64(mut p)? },
+                                "unit" => { fee.unit = opt_str(mut p)? },
+                                _ => { p.skip_value()? },
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    out.push(fee)
+                } else {
+                    p.skip_value()?
+                }
+            } else {
+                break
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    out
+}
+
+priv fn i64_array(mut p: std.json.Pull) -> Vec<i64> fails { std.json.Bad } {
+    let out: Vec<i64> = []
+    if p.peek_kind()? is .Array {
+        p.enter_array()?
+        loop {
+            let e = p.next_elem_kind()?
+            if e is .Some(_) {
+                out.push(opt_i64(mut p)?)
+            } else {
+                break
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    out
+}
+
+priv fn parse_retention(mut p: std.json.Pull) -> Vec<RelayRetentionDocument> fails { std.json.Bad } {
+    let out: Vec<RelayRetentionDocument> = []
+    if p.peek_kind()? is .Array {
+        p.enter_array()?
+        loop {
+            let e = p.next_elem_kind()?
+            if e is .Some(_) {
+                if p.peek_kind()? is .Object {
+                    let ret = RelayRetentionDocument { time: 0i64, count: 0i64, kinds: [] }
+                    p.enter_object()?
+                    loop {
+                        let key = p.next_field_key()?
+                        if key is .Some(raw) {
+                            let k = std.json.key_str(raw)?
+                            if p.peek_kind()? is .Null {
+                                p.read_null()?
+                                continue
+                            }
+                            match k {
+                                "time" => { ret.time = opt_i64(mut p)? },
+                                "count" => { ret.count = opt_i64(mut p)? },
+                                "kinds" => { ret.kinds = i64_array_array(mut p)? },
+                                _ => { p.skip_value()? },
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    out.push(ret)
+                } else {
+                    p.skip_value()?
+                }
+            } else {
+                break
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    out
+}
+
+priv fn i64_array_array(mut p: std.json.Pull) -> Vec<Vec<i64>> fails { std.json.Bad } {
+    let out: Vec<Vec<i64>> = []
+    if p.peek_kind()? is .Array {
+        p.enter_array()?
+        loop {
+            let e = p.next_elem_kind()?
+            if e is .Some(_) {
+                out.push(i64_array(mut p)?)
+            } else {
+                break
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    out
+}
+
+/// Fetch the relay information document for a URL (Go `Fetch`): the
+/// scheme is rewritten ws->http / wss->https and the NIP-11 Accept header
+/// is sent. Status codes are not checked, as in Go.
+pub fn fetch(url: str) -> RelayInformationDocument needs { http.Client, nostr.Shim } fails { Nip11Error } {
+    let normalized = nostr.normalize_url(url)
+    if normalized.len() < 8u64 {
+        fail Nip11Error.InvalidUrl
+    }
+    let doc = RelayInformationDocument.new()
+    doc.url = normalized.clone()
+    let http_url = "http${normalized[2u64..]}"
+    let opts = http.RequestOptions {
+        headers: [("Accept", "application/nostr+json"), ("User-Agent", "nostrlib/go")],
+        ..http.RequestOptions {}
+    }
+    let resp = try { http.Client.get(http_url, opts)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail Nip11Error.FetchFailed,
+    }
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    let parsed = parse_document(text)?
+    doc.name = parsed.name
+    doc.description = parsed.description
+    doc.pubkey = parsed.pubkey
+    doc.self_pubkey = parsed.self_pubkey
+    doc.contact = parsed.contact
+    doc.supported_nips = parsed.supported_nips
+    doc.software = parsed.software
+    doc.version = parsed.version
+    doc.limitation = parsed.limitation
+    doc.relay_countries = parsed.relay_countries
+    doc.language_tags = parsed.language_tags
+    doc.tags = parsed.tags
+    doc.posting_policy = parsed.posting_policy
+    doc.payments_url = parsed.payments_url
+    doc.fees = parsed.fees
+    doc.retention = parsed.retention
+    doc.icon = parsed.icon
+    doc.banner = parsed.banner
+    doc.supported_grasps = parsed.supported_grasps
+    doc
+}

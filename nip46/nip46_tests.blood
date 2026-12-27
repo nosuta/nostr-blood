@@ -1,0 +1,94 @@
+// Ported semantics from ../nostr/nip46/nip46_test.go plus in-memory
+// signer/client exchange (no relays involved).
+namespace nostr.nip46
+
+test "valid bunker url" {
+    provide { nostr.Shim } {
+        assert is_valid_bunker_url("bunker://3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d?relay=wss%3A%2F%2Frelay.damus.io&relay=wss%3A%2F%2Frelay.snort.social&relay=wss%3A%2F%2Frelay.nsecbunker.com")
+        assert !is_valid_bunker_url("askjdbkajdbv")
+        assert !is_valid_bunker_url("asdjasbndksa@asjdnksa.com")
+        assert !is_valid_bunker_url("https://hello.com?relays=wss://xxxxxx.xxxx")
+        assert !is_valid_bunker_url("bunker://fa883d107ef9e558472c4eb9aaaefa459d?relay=wss%3A%2F%2Frelay.damus.io&relay=wss%3A%2F%2Frelay.snort.social&relay=wss%3A%2F%2Frelay.nsecbunker.com")
+    }
+}
+
+test "signer client exchange" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let now = nostr.Timestamp { secs: 1700000000i64 }
+        let signer = StaticKeySigner.new(nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000001"))
+        let client = new_bunker(nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000002"), signer.public_key(), ["wss://x.com"])?
+        let (id, req_evt) = client.make_request_event("ping", [], now)?
+        let _ = id
+        let (_req, resp, resp_evt) = signer.handle_request(req_evt.clone(), now)?
+        assert resp.result == "pong"
+        match client.handle_response_event(resp_evt.clone()) {
+            .Some(.Response(r)) => { assert r.result == "pong" },
+            _ => { assert false },
+        }
+        // Duplicate request id is rejected.
+        let dup: bool = try { signer.handle_request(req_evt.clone(), now)?; false } catch {
+            Nip46Error.AlreadyHandled => true,
+            _ => false,
+        }
+        assert dup
+        // get_public_key
+        let (_id2, evt2) = client.make_request_event("get_public_key", [], now)?
+        let (_r2, resp2, resp_evt2) = signer.handle_request(evt2, now)?
+        assert resp2.result == signer.public_key().hex()
+        // Unknown method fails.
+        let (_id3, evt3) = client.make_request_event("bogus_method", [], now)?
+        let unknown: bool = try { signer.handle_request(evt3, now)?; false } catch {
+            Nip46Error.UnknownMethod { .. } => true,
+            _ => false,
+        }
+        assert unknown
+    }
+}
+
+test "signer sign_event method" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let now = nostr.Timestamp { secs: 1700000000i64 }
+        let signer = StaticKeySigner.new(nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000001"))
+        let client = new_bunker(nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000002"), signer.public_key(), ["wss://x.com"])?
+        let to_sign = nostr.Event.new()
+        to_sign.kind = nostr.KindTextNote
+        to_sign.content = "sign me"
+        to_sign.created_at = now
+        let (_id, req_evt) = client.make_request_event("sign_event", [to_sign.to_json()], now)?
+        let (_req, resp, resp_evt) = signer.handle_request(req_evt, now)?
+        let signed = nostr.Event.from_json(resp.result.clone())?
+        assert signed.check_id()
+        assert signed.verify_signature()
+        assert signed.pubkey == signer.public_key()
+        let _ = resp_evt
+    }
+}
+
+test "nostrconnect uri handling" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let now = nostr.Timestamp { secs: 1700000000i64 }
+        let signer = StaticKeySigner.new(nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000001"))
+        let client_pub = nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000002").public_key()
+        let (resp, _evt) = signer.handle_nostrconnect_uri(client_pub.hex(), "s3cret", now)?
+        assert resp.result == "s3cret"
+        // Generated URI parses back.
+        let generated = generate_nostrconnect_url(nostr.SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000002"), ["wss://relay.example"], [], "My App", "", "")?
+        let parsed = parse_nostrconnect_uri(generated.clone())?
+        assert parsed.host_hex == client_pub.hex()
+        assert parsed.relays == ["wss://relay.example"]
+        assert parsed.name == "My App"
+        assert parsed.secret.len() == 32u64
+    }
+}
+
+test "request response json shapes" {
+    let req = Request { id: "1", method: "ping", params: [] }
+    assert req.to_json() == "{\"id\":\"1\",\"method\":\"ping\",\"params\":[]}"
+    let (parsed, ok) = request_from_json_lenient(req.to_json())
+    assert ok
+    assert parsed.method == "ping"
+    let resp = Response { id: "1", error: "", result: "pong" }
+    assert resp.to_json() == "{\"id\":\"1\",\"result\":\"pong\"}"
+    let resp2 = Response { id: "1", error: "boom", result: "" }
+    assert resp2.to_json() == "{\"id\":\"1\",\"error\":\"boom\"}"
+}

@@ -1,0 +1,153 @@
+// NIP-53 live events. Ported from ../nostr/nip53/nip53.go including its
+// quirks: "starts"/"ends" tags are parsed but never assigned (the inner
+// switch tests "start"/"end"), the "image" tag is written from the title,
+// and relays are written back as "relay" tags.
+namespace nostr.nip53
+
+/// One live-event participant.
+@derive(Eq)
+pub struct Participant {
+    pub pubkey: nostr.PubKey,
+    pub relay: str,
+    pub role: str,
+}
+
+/// A parsed kind-30311 live event.
+@derive(Eq)
+pub struct LiveEvent {
+    pub identifier: str,
+    pub title: str,
+    pub summary: str,
+    pub image: str,
+    pub status: str,
+    pub current_participants: i64,
+    pub total_participants: i64,
+    pub streaming: Vec<str>,
+    pub recording: Vec<str>,
+    pub starts: nostr.Timestamp,
+    pub has_starts: bool,
+    pub ends: nostr.Timestamp,
+    pub has_ends: bool,
+    pub participants: Vec<Participant>,
+    pub hashtags: Vec<str>,
+    pub relays: Vec<str>,
+}
+
+pub fn parse_live_event(event: nostr.Event) -> LiveEvent needs { nostr.Shim } {
+    let liev = LiveEvent {
+        identifier: "",
+        title: "",
+        summary: "",
+        image: "",
+        status: "",
+        current_participants: 0i64,
+        total_participants: 0i64,
+        streaming: [],
+        recording: [],
+        starts: nostr.Timestamp { secs: 0i64 },
+        has_starts: false,
+        ends: nostr.Timestamp { secs: 0i64 },
+        has_ends: false,
+        participants: [],
+        hashtags: [],
+        relays: [],
+    }
+    for tag in event.tags.items {
+        if tag.items.len() < 2u64 {
+            continue
+        }
+        match tag.items[0].clone() {
+            "d" => { liev.identifier = tag.items[1].clone() },
+            "title" => { liev.title = tag.items[1].clone() },
+            "summary" => { liev.summary = tag.items[1].clone() },
+            "image" => { liev.image = tag.items[1].clone() },
+            "status" => { liev.status = tag.items[1].clone() },
+            "starts" | "ends" => {
+                // Go quirk: parsed, then discarded by the mismatched
+                // inner switch ("start"/"end" never equal the tags).
+                let _parsed = try { std.num.parse_i64(tag.items[1].clone())? } catch {
+                    std.Malformed { .. } => 0i64,
+                    std.Overflow { .. } => 0i64,
+                }
+            }
+            "streaming" => { liev.streaming.push(tag.items[1].clone()) },
+            "recording" => { liev.recording.push(tag.items[1].clone()) },
+            "p" => {
+                let pk_opt: Option<nostr.PubKey> = try { .Some(nostr.PubKey.from_hex_checked(tag.items[1].clone())?) } catch {
+                    std.Malformed { .. } => .None,
+                }
+                if pk_opt is .Some(pk) {
+                    let part = Participant { pubkey: pk, relay: "", role: "" }
+                    if tag.items.len() > 2u64 {
+                        part.relay = tag.items[2].clone()
+                        if tag.items.len() > 3u64 {
+                            part.role = tag.items[3].clone()
+                        }
+                    }
+                    liev.participants.push(part)
+                }
+            }
+            "relays" => { liev.relays.push(tag.items[1].clone()) },
+            "t" => { liev.hashtags.push(tag.items[1].clone()) },
+            "current_participants" => { liev.current_participants = parse_i64_or0(tag.items[1].clone()) },
+            "total_participants" => { liev.total_participants = parse_i64_or0(tag.items[1].clone()) },
+            _ => {},
+        }
+    }
+    liev
+}
+
+priv fn parse_i64_or0(s: str) -> i64 {
+    try { std.num.parse_i64(s)? } catch {
+        std.Malformed { .. } => 0i64,
+        std.Overflow { .. } => 0i64,
+    }
+}
+
+pub fn LiveEvent.get_host(liev: LiveEvent) -> Option<Participant> {
+    for part in liev.participants {
+        if part.role == "host" {
+            return .Some(part.clone())
+        }
+    }
+    .None
+}
+
+priv const ZERO_TIME_UNIX: i64 = -62135596800i64
+
+/// Serialize to tags (Go `ToHashtags`, quirks included).
+pub fn LiveEvent.to_tags(liev: LiveEvent) -> nostr.Tags {
+    let items: Vec<nostr.Tag> = []
+    items.push(nostr.Tag { items: ["d", liev.identifier.clone()] })
+    items.push(nostr.Tag { items: ["title", liev.title.clone()] })
+    if liev.image != "" {
+        items.push(nostr.Tag { items: ["image", liev.title.clone()] })
+    }
+    let starts_secs = if liev.has_starts { liev.starts.secs } else { ZERO_TIME_UNIX }
+    items.push(nostr.Tag { items: ["start", "${starts_secs}"] })
+    if liev.has_ends {
+        items.push(nostr.Tag { items: ["end", "${liev.ends.secs}"] })
+    }
+    for url in liev.streaming {
+        items.push(nostr.Tag { items: ["streaming", url.clone()] })
+    }
+    for url in liev.recording {
+        items.push(nostr.Tag { items: ["recording", url.clone()] })
+    }
+    for part in liev.participants {
+        items.push(nostr.Tag { items: ["p", part.pubkey.hex(), part.relay.clone(), part.role.clone()] })
+    }
+    for t in liev.hashtags {
+        items.push(nostr.Tag { items: ["t", t.clone()] })
+    }
+    if liev.current_participants != 0i64 {
+        items.push(nostr.Tag { items: ["current_participants", "${liev.current_participants}"] })
+    }
+    if liev.total_participants != 0i64 {
+        items.push(nostr.Tag { items: ["total_participants", "${liev.total_participants}"] })
+    }
+    for r in liev.relays {
+        items.push(nostr.Tag { items: ["relay", r.clone()] })
+    }
+    nostr.Tags { items }
+}

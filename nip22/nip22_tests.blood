@@ -1,0 +1,38 @@
+// Ported semantics from ../nostr/nip22/nip22.go.
+namespace nostr.nip22
+
+test "root and parent pointers" {
+    provide { nostr.Shim } {
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let pk = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let root_tags = nostr.Tags {
+            items: [
+                nostr.Tag { items: ["E", id.clone()] },
+                nostr.Tag { items: ["e", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] },
+            ],
+        }
+        match get_thread_root(root_tags) {
+            .Some(.Event(ep)) => { assert ep.id.hex() == id },
+            _ => { assert false },
+        }
+        let parent_tags = nostr.Tags {
+            items: [
+                nostr.Tag { items: ["A", "30023:${pk}:article"] },
+                nostr.Tag { items: ["a", "30023:${pk}:article"] },
+            ],
+        }
+        match get_immediate_parent(parent_tags) {
+            .Some(.Entity(ep)) => { assert ep.identifier == "article" },
+            _ => { assert false },
+        }
+        match get_thread_root(parent_tags) {
+            .Some(.Entity(ep)) => { assert ep.kind == nostr.KindArticle },
+            _ => { assert false },
+        }
+        let ext_tags = nostr.Tags { items: [nostr.Tag { items: ["I", "https://example.com/x"] }] }
+        match get_thread_root(ext_tags) {
+            .Some(.External(ep)) => { assert ep.thing == "https://example.com/x" },
+            _ => { assert false },
+        }
+    }
+}
