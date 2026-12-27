@@ -6,6 +6,9 @@ namespace nostr
 extern service Shim {
     fn pubkey(sk: [u8], @ptr mut out: [u8]) -> i32 = "shim_pubkey"
     fn pubkey_parse(pk: [u8]) -> i32 = "shim_pubkey_parse"
+    fn pubkey_compressed(sk: [u8], @ptr mut out: [u8]) -> i32 = "shim_pubkey_compressed"
+    fn ecdh(pub: [u8], sk: [u8], @ptr mut out: [u8]) -> i32 = "shim_ecdh"
+    fn privkey_tweak_add(mut sk: [u8], tweak: [u8]) -> i32 = "shim_privkey_tweak_add"
     fn sign(msg32: [u8], sk: [u8], @ptr aux32: [u8], @ptr mut sig: [u8]) -> i32 = "shim_schnorr_sign"
     fn verify(@ptr sig: [u8], msg32: [u8], pub32: [u8]) -> i32 = "shim_schnorr_verify"
 }

@@ -1,0 +1,27 @@
+// Core of nip17.PrepareMessage (../nostr/nip17/nip17.go) without the pool.
+namespace nostr.nip17
+
+test "prepare message round trip" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Live } {
+        let alice_sk = nostr.SecretKey.generate()?
+        let bob_sk = nostr.SecretKey.generate()?
+        let bob_pk = bob_sk.public_key()
+        let alice_bytes = alice_sk.bytes()
+        let signer = nostr.KeySigner.new(move alice_sk)
+        let tags = nostr.Tags { items: [nostr.Tag { items: ["t", "hello"] }] }
+        let (to_us, to_them) = prepare_message("hi bob", tags, signer, bob_pk)?
+        assert to_them.kind == nostr.KindGiftWrap
+        assert to_us.kind == nostr.KindGiftWrap
+        let rumor = unwrap_message(to_them, bob_sk)?
+        assert rumor.kind == nostr.KindDirectMessage
+        assert rumor.content == "hi bob"
+        assert rumor.pubkey == signer.public_key()
+        assert rumor.tags.has("t")
+        assert rumor.tags.find_with_value("p", bob_pk.hex()) is .Some(_)
+        // The self-copy unwraps with our own key to the same rumor.
+        let self_sk = nostr.SecretKey.from_slice(alice_bytes) ?? nostr.SecretKey.zero()
+        let self_rumor = unwrap_message(to_us, self_sk)?
+        assert self_rumor.content == "hi bob"
+        assert self_rumor.id == rumor.id
+    }
+}

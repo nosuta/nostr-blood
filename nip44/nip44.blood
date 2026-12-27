@@ -1,0 +1,187 @@
+// NIP-44 v2 encrypted payloads. Ported from ../nostr/nip44/nip44.go.
+namespace nostr.nip44
+
+/// NIP-44 failures, mirroring the Go error cases.
+@derive(Eq, Copy)
+pub enum Nip44Error {
+    /// Secret key is zero or >= the curve order.
+    InvalidPrivateKey,
+    /// Peer pubkey is not a valid curve point.
+    InvalidPublicKey,
+    EmptyPlaintext,
+    /// Base64 string shorter than the minimum payload encoding.
+    InvalidPayloadLength,
+    /// Decoded payload shorter than the minimum (1+32+34+32).
+    InvalidDataLength,
+    UnknownVersion,
+    InvalidBase64,
+    InvalidHmac,
+    InvalidPadding,
+    /// Internal key-derivation failure (unreachable for fixed-size inputs).
+    KeyDerivation,
+}
+
+const VERSION: u8 = 2u8
+
+/// The scalar field order n, for GenerateConversationKey's validity check.
+const CURVE_N_HEX: [u8; 32] = [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xfeu8, 0xbau8, 0xaeu8, 0xdcu8, 0xe6u8, 0xafu8, 0x48u8, 0xa0u8, 0x3bu8, 0xbfu8, 0xd2u8, 0x5eu8, 0x8cu8, 0xd0u8, 0x36u8, 0x41u8, 0x41u8]
+
+/// Derive the conversation key with a peer (Go `GenerateConversationKey`):
+/// HKDF-Extract(salt="nip44-v2", IKM=ECDH shared secret X coordinate).
+pub fn generate_conversation_key(pub: nostr.PubKey, sk: nostr.SecretKey) -> [u8; 32] needs { nostr.Shim } fails { Nip44Error } {
+    let skb = sk.bytes()
+    let zero = true
+    for b in skb {
+        if b != 0u8 { zero = false }
+    }
+    if zero || !bytes_less_than(skb, CURVE_N_HEX) {
+        fail Nip44Error.InvalidPrivateKey
+    }
+    let shared = match nostr.shared_secret_x(pub, sk) {
+        .Some(s) => s,
+        .None => fail Nip44Error.InvalidPublicKey,
+    }
+    std.crypto.hkdf_sha256_extract("nip44-v2", shared)
+}
+
+priv fn bytes_less_than(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// Encrypt with a conversation key (Go `Encrypt`). A None nonce — or an
+/// all-zero one, as in Go — draws a random nonce from the Random service.
+pub fn encrypt(plaintext: str, conversation_key: [u8; 32], nonce: Option<[u8; 32]>) -> str needs { std.sys.Random } fails { Nip44Error, std.os.Errno } {
+    let nonce_b: [u8; 32] = [0u8; 32]
+    match nonce {
+        .Some(n) => { nonce_b = n },
+        .None => {},
+    }
+    let nonce_zero = true
+    for b in nonce_b {
+        if b != 0u8 { nonce_zero = false }
+    }
+    if nonce_zero {
+        let v = std.sys.Random.bytes(32u64)?
+        for i in 0..32u64 { nonce_b[i] = v[i] }
+    }
+    let (cc20key, cc20nonce, hmac_key) = message_keys(conversation_key, nonce_b)?
+    let plain: [u8] = plaintext
+    let size = plain.len()
+    if size == 0u64 {
+        fail Nip44Error.EmptyPlaintext
+    }
+    let padding = calc_padding(size)
+    let padded = std.bytes.Bytes.new()
+    if size < 65536u64 {
+        padded.push_u16_be(size.to_u16())
+        padded.push_bytes(plain)
+        for _ in 0..(padding - size) { padded.push_byte(0u8) }
+    } else {
+        padded.push_u16_be(0u16)
+        padded.push_u32_be(size.to_u32())
+        padded.push_bytes(plain)
+        for _ in 0..(padding - size) { padded.push_byte(0u8) }
+    }
+    let ciphertext = chacha20_xor(cc20key, cc20nonce, padded.view_of())?
+    let mac = sha256_hmac(hmac_key, nonce_b, ciphertext)
+    let concat = std.bytes.Bytes.new()
+    concat.push_byte(VERSION)
+    concat.push_bytes(nonce_b)
+    concat.push_bytes(ciphertext)
+    concat.push_bytes(mac)
+    std.enc.base64_str(concat.view_of(), std.enc.Base64.Standard)
+}
+
+/// Decrypt with a conversation key (Go `Decrypt`).
+pub fn decrypt(b64_ciphertext: str, conversation_key: [u8; 32]) -> str fails { Nip44Error } {
+    if b64_ciphertext.len() < 132u64 {
+        fail Nip44Error.InvalidPayloadLength
+    }
+    let bb: [u8] = b64_ciphertext
+    if bb[0u64] == 35u8 {
+        fail Nip44Error.UnknownVersion
+    }
+    let decoded = try { std.enc.base64_decode_vec(b64_ciphertext, std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => fail Nip44Error.InvalidBase64,
+    }
+    if decoded[0u64] != VERSION {
+        fail Nip44Error.UnknownVersion
+    }
+    let d_len = decoded.len()
+    if d_len < 99u64 {
+        fail Nip44Error.InvalidDataLength
+    }
+    let nonce_b: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { nonce_b[i] = decoded[1u64 + i] }
+    let ciphertext: [u8] = decoded.view_of()[33u64..d_len - 32u64]
+    let given_mac: [u8] = decoded.view_of()[d_len - 32u64..d_len]
+    let (cc20key, cc20nonce, hmac_key) = message_keys(conversation_key, nonce_b)?
+    let expected_mac = sha256_hmac(hmac_key, nonce_b, ciphertext)
+    if expected_mac != given_mac {
+        fail Nip44Error.InvalidHmac
+    }
+    let padded = chacha20_xor(cc20key, cc20nonce, ciphertext)?
+    if padded.len() < 34u64 {
+        fail Nip44Error.InvalidPadding
+    }
+    let pv: [u8] = padded.view_of()
+    let unpadded_len: u64 = ((pv[0u64].to_u64()) << 8u64) | pv[1u64].to_u64()
+    let offset: u64 = 2u64
+    if unpadded_len == 0u64 {
+        unpadded_len = ((pv[2u64].to_u64()) << 24u64) | ((pv[3u64].to_u64()) << 16u64) | ((pv[4u64].to_u64()) << 8u64) | pv[5u64].to_u64()
+        offset = 6u64
+    }
+    if unpadded_len < 1u64 || padded.len() != offset + calc_padding(unpadded_len) {
+        fail Nip44Error.InvalidPadding
+    }
+    try { std.text.from_utf8_slice(pv[offset..offset + unpadded_len])? } catch {
+        std.Malformed { .. } => fail Nip44Error.InvalidPadding,
+    }
+}
+
+/// HKDF-Expand the conversation key with the nonce as info, reading
+/// chacha key (32), chacha nonce (12), HMAC key (32) (Go `messageKeys`).
+priv fn message_keys(conversation_key: [u8; 32], nonce_b: [u8; 32]) -> ([u8; 32], [u8; 12], [u8; 32]) fails { Nip44Error } {
+    let okm = try { std.crypto.hkdf_sha256_expand(conversation_key, nonce_b, 76u64)? } catch {
+        std.crypto.HkdfError.OutputTooLong => fail Nip44Error.KeyDerivation,
+    }
+    let cc20key: [u8; 32] = [0u8; 32]
+    let cc20nonce: [u8; 12] = [0u8; 12]
+    let hmac_key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { cc20key[i] = okm[i] }
+    for i in 0..12u64 { cc20nonce[i] = okm[32u64 + i] }
+    for i in 0..32u64 { hmac_key[i] = okm[44u64 + i] }
+    (cc20key, cc20nonce, hmac_key)
+}
+
+priv fn chacha20_xor(key: [u8; 32], nonce_b: [u8; 12], data: [u8]) -> Vec<u8> fails { Nip44Error } {
+    let out = std.bytes.Bytes.zeroed(data.len())
+    try { std.crypto.chacha20_xor_into(key, 0u32, nonce_b, data, mut out.slice_mut(0u64, out.len()))?; out.into_vec() } catch {
+        std.crypto.AeadSealError.InputTooLong => fail Nip44Error.KeyDerivation,
+    }
+}
+
+priv fn sha256_hmac(key: [u8; 32], nonce_b: [u8; 32], ciphertext: [u8]) -> [u8; 32] {
+    let h = std.crypto.HmacSha256.new(key)
+    h.update(nonce_b)
+    h.update(ciphertext)
+    h.finish()
+}
+
+priv fn calc_padding(size: u64) -> u64 {
+    if size <= 32u64 { return 32u64 }
+    let p: u64 = 1u64
+    while p * 2u64 <= size - 1u64 {
+        p *= 2u64
+    }
+    let chunk_raw = p / 4u64
+    let chunk = chunk_raw
+    if chunk_raw < 32u64 {
+        32u64 * (((size - 1u64) / 32u64) + 1u64)
+    } else {
+        chunk * (((size - 1u64) / chunk) + 1u64)
+    }
+}

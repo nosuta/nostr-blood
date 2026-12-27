@@ -1,0 +1,189 @@
+// NIP-06 (BIP39 seed phrases + BIP32 derivation at m/44'/1237'/0/0/0).
+// Ported from ../nostr/nip06/nip06.go. The 2048-word English list is
+// generated into wordlist.blood.
+namespace nostr.nip06
+
+/// NIP-06 failures.
+@derive(Eq, Copy)
+pub enum Nip06Error {
+    /// Seed too short for a BIP32 master key.
+    InvalidSeed,
+    /// Child derivation produced an invalid key (IL >= n or zero result).
+    InvalidChildKey,
+    /// Internal PBKDF2 failure.
+    KeyDerivation,
+}
+
+const HARDENED: u32 = 0x80000000u32
+
+/// A fresh 24-word mnemonic from 256 bits of Random-service entropy
+/// (Go `GenerateSeedWords`).
+pub fn generate_seed_words() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = std.sys.Random.bytes(32u64)?
+    match mnemonic_from_entropy(entropy.view_of()) {
+        .Some(words) => words,
+        .None => "",
+    }
+}
+
+/// Words for an entropy byte string of 16/20/24/28/32 bytes (BIP-0039).
+/// None for other lengths.
+pub fn mnemonic_from_entropy(entropy: [u8]) -> Option<str> {
+    let n = entropy.len()
+    if n != 16u64 && n != 20u64 && n != 24u64 && n != 28u64 && n != 32u64 {
+        return .None
+    }
+    let hash: [u8; 32] = std.crypto.sha256(entropy)
+    let cs_bits: u64 = (n * 8u64) / 32u64
+    let total_bits = n * 8u64 + cs_bits
+    let words = ""
+    let first = true
+    let word_pos: u64 = 0u64
+    while word_pos < total_bits / 11u64 {
+        match entropy_bit_index(entropy, hash, word_pos, 0u64, total_bits) {
+            .Some(v) => {
+                if first {
+                    first = false
+                } else {
+                    words.push(" ")
+                }
+                words.push(word_at(v))
+            }
+            .None => return .None,
+        }
+        word_pos += 1u64
+    }
+    .Some(words)
+}
+
+priv fn entropy_bit_index(entropy: [u8], hash: [u8; 32], word_index: u64, _bit_offset: u64, total_bits: u64) -> Option<u64> {
+    let start_bit = word_index * 11u64
+    if start_bit >= total_bits { return .None }
+    let ent_len = entropy.len()
+    let value: u64 = 0u64
+    for k in 0..11u64 {
+        let pos = start_bit + k
+        let bit: u64 = 0u64
+        if pos < ent_len * 8u64 {
+            bit = ((entropy[pos / 8u64].to_u32() >> (7u64 - (pos % 8u64)).to_u32()) & 1u32).to_u64()
+        } else {
+            let cs_pos = pos - ent_len * 8u64
+            bit = ((hash[0u64].to_u32() >> (7u64 - cs_pos).to_u32()) & 1u32).to_u64()
+        }
+        value = (value << 1u64) | bit
+    }
+    .Some(value)
+}
+
+/// The 64-byte BIP39 seed for a mnemonic (empty passphrase, as in Go).
+pub fn seed_from_words(words: str) -> Vec<u8> {
+    let salt: [u8] = "mnemonic"
+    let pw: [u8] = words
+    try { std.crypto.pbkdf2_hmac_sha512(pw, salt, 2048u32, 64u64)? } catch {
+        std.crypto.Pbkdf2Error.InvalidIterations | std.crypto.Pbkdf2Error.EmptyOutput | std.crypto.Pbkdf2Error.OutputTooLong => []
+    }
+}
+
+/// Whether the words form a valid mnemonic (word count, wordlist and
+/// checksum all check out; Go `ValidateWords`).
+pub fn validate_words(words: str) -> bool {
+    let parts = words.split(" ")
+    let count = parts.len()
+    if count != 12u64 && count != 15u64 && count != 18u64 && count != 21u64 && count != 24u64 {
+        return false
+    }
+    let indices: Vec<u64> = []
+    for w in parts {
+        match word_index(w) {
+            .Some(i) => { indices.push(i) },
+            .None => return false,
+        }
+    }
+    let total_bits = count * 11u64
+    let cs_bits = total_bits / 33u64
+    let ent_bits = total_bits - cs_bits
+    let ent_bytes_len = ent_bits / 8u64
+    let entropy: Vec<u8> = []
+    for i in 0..ent_bytes_len {
+        let byte_val: u8 = 0u8
+        for k in 0..8u64 {
+            let pos = i * 8u64 + k
+            let word_idx = pos / 11u64
+            let bit_in_word = pos % 11u64
+            let bit = ((indices[word_idx] >> (10u64 - bit_in_word).to_u32()) & 1u64).to_u8()
+            byte_val = (byte_val << 1u8) | bit
+        }
+        entropy.push(byte_val)
+    }
+    let hash: [u8; 32] = std.crypto.sha256(entropy.view_of())
+    let last_word = indices[count - 1u64]
+    let given_cs = last_word & ((1u64 << cs_bits.to_u32()) - 1u64)
+    let expected_cs = (hash[0u64].to_u64()) >> (8u64 - cs_bits).to_u32()
+    given_cs == expected_cs
+}
+
+/// Derive the hex secret key at m/44'/1237'/0/0/0 from a BIP32 seed
+/// (Go `PrivateKeyFromSeed`).
+pub fn private_key_from_seed(seed: [u8]) -> str needs { nostr.Shim } fails { Nip06Error } {
+    if seed.len() < 16u64 {
+        fail Nip06Error.InvalidSeed
+    }
+    let master = hmac512("Bitcoin seed", seed)
+    let key: [u8; 32] = [0u8; 32]
+    let chain: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        key[i] = master[i]
+        chain[i] = master[32u64 + i]
+    }
+    let path: [u32; 5] = [HARDENED + 44u32, HARDENED + 1237u32, HARDENED + 0u32, 0u32, 0u32]
+    for index in path {
+        let (next_key, next_chain) = child_key(key, chain, index)?
+        key = next_key
+        chain = next_chain
+    }
+    nostr.hex_encode(key)
+}
+
+priv fn child_key(priv_key: [u8; 32], chain: [u8; 32], index: u32) -> ([u8; 32], [u8; 32]) needs { nostr.Shim } fails { Nip06Error } {
+    let data = std.bytes.Bytes.new()
+    if index >= HARDENED {
+        data.push_byte(0u8)
+        data.push_bytes(priv_key)
+    } else {
+        let comp = pubkey_compressed(priv_key) ?? fail Nip06Error.InvalidChildKey
+        data.push_bytes(comp)
+    }
+    data.push_u32_be(index)
+    let i64v = hmac512_bytes(chain, data.view_of())
+    let il: [u8; 32] = [0u8; 32]
+    let ir: [u8; 32] = [0u8; 32]
+    for j in 0..32u64 {
+        il[j] = i64v[j]
+        ir[j] = i64v[32u64 + j]
+    }
+    let child = priv_key
+    if nostr.Shim.privkey_tweak_add(mut child, il) != 1i32 {
+        fail Nip06Error.InvalidChildKey
+    }
+    (child, ir)
+}
+
+priv fn pubkey_compressed(sk: [u8; 32]) -> Option<[u8; 33]> needs { nostr.Shim } {
+    let out: [u8; 33] = [0u8; 33]
+    if nostr.Shim.pubkey_compressed(sk, mut out) == 1i32 {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+priv fn hmac512(key_str: str, data: [u8]) -> [u8; 64] {
+    let kb: [u8] = key_str
+    hmac512_bytes(kb, data)
+}
+
+priv fn hmac512_bytes(key: [u8], data: [u8]) -> [u8; 64] {
+    let h = std.crypto.HmacSha512.new(key)
+    h.update(data)
+    h.finish()
+}

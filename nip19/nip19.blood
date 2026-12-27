@@ -397,3 +397,17 @@ priv fn bytes_ascii_str(b: std.bytes.Bytes) -> str {
         std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
     }
 }
+
+/// Bech32-encode raw bytes under any HRP (used by nip49's ncryptsec).
+pub fn encode_raw(hrp: str, data: [u8]) -> str {
+    encode_bech32(hrp, data)
+}
+
+/// Bech32-decode to raw bytes (used by nip49's ncryptsec).
+pub fn decode_raw(code: str) -> (str, Vec<u8>) fails { std.Malformed } {
+    let (prefix, bits5) = bech32_decode(code)?
+    match convert_bits(bits5, 5u32, 8u32, false) {
+        .Some(d) => (prefix, d),
+        .None => fail std.Malformed { at: 0 },
+    }
+}

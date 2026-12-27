@@ -1,0 +1,52 @@
+// Ported from ../nostr/nip49/nip49_test.go.
+namespace nostr.nip49
+
+test "decrypt key from nip text" {
+    provide { nostr.Shim } {
+        let ncrypt = "ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8th8wclt0h4p"
+        let secret_key = decrypt(ncrypt, "nostr")?
+        assert secret_key.bytes() == nostr.SecretKey.must_from_hex("3501454135014541350145413501453fefb02227e449e57cf4d3a3ce05378683").bytes()
+    }
+}
+
+test "encrypt and decrypt" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let cases: Vec<(str, str, u8, u8)> = [
+            (".ksjabdk.aselqwe", "14c226dbdd865d5e1645e72c7470fd0a17feb42cc87b750bab6538171b3a3f8a", 1u8, 0x00u8),
+            ("skjdaklrnçurbç l", "f7f2f77f98890885462764afb15b68eb5f69979c8046ecb08cad7c4ae6b221ab", 2u8, 0x01u8),
+            ("777z7z7z7z7z7z7z", "11b25a101667dd9208db93c0827c6bdad66729a5b521156a7e9d3b22b3ae8944", 3u8, 0x02u8),
+            (".ksjabdk.aselqwe", "14c226dbdd865d5e1645e72c7470fd0a17feb42cc87b750bab6538171b3a3f8a", 7u8, 0x00u8),
+            ("skjdaklrnçurbç l", "f7f2f77f98890885462764afb15b68eb5f69979c8046ecb08cad7c4ae6b221ab", 8u8, 0x01u8),
+            ("777z7z7z7z7z7z7z", "11b25a101667dd9208db93c0827c6bdad66729a5b521156a7e9d3b22b3ae8944", 9u8, 0x02u8),
+            ("", "f7f2f77f98890885462764afb15b68eb5f69979c8046ecb08cad7c4ae6b221ab", 4u8, 0x00u8),
+            ("", "11b25a101667dd9208db93c0827c6bdad66729a5b521156a7e9d3b22b3ae8944", 5u8, 0x01u8),
+            ("", "f7f2f77f98890885462764afb15b68eb5f69979c8046ecb08cad7c4ae6b221ab", 1u8, 0x00u8),
+            ("ÅΩẛ̣", "11b25a101667dd9208db93c0827c6bdad66729a5b521156a7e9d3b22b3ae8944", 9u8, 0x01u8),
+            ("ÅΩṩ", "11b25a101667dd9208db93c0827c6bdad66729a5b521156a7e9d3b22b3ae8944", 9u8, 0x01u8),
+        ]
+        for case in cases {
+            let sk = nostr.SecretKey.must_from_hex(case.1)
+            let code = encrypt(sk, case.0, case.2, case.3)?
+            assert code.starts_with("ncryptsec1")
+            assert code.len() == 162u64
+            let back = decrypt(code, case.0)?
+            assert back.bytes() == sk.bytes()
+        }
+    }
+}
+
+test "normalization" {
+    let nonce: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let key1 = get_key("ÅΩẛ̣", nonce, 3u8)?
+    let key2 = get_key("ÅΩṩ", nonce, 3u8)?
+    assert key1 == key2
+}
+
+test "decrypt wrong password fails" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let sk = nostr.SecretKey.must_from_hex("14c226dbdd865d5e1645e72c7470fd0a17feb42cc87b750bab6538171b3a3f8a")
+        let code = encrypt(sk, "right", 1u8, 0x00u8)?
+        let outcome: bool = try { decrypt(code, "wrong")?; false } catch { Nip49Error.DecryptFailed => true, Nip49Error.InvalidBech32 | Nip49Error.WrongPrefix | Nip49Error.WrongVersion | Nip49Error.KeyDerivation => false }
+        assert outcome
+    }
+}

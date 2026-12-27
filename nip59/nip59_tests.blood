@@ -1,0 +1,60 @@
+// nip59 has no dedicated Go test file; these mirror GiftWrap/GiftUnwrap
+// semantics from ../nostr/nip59/nip59.go and nip17 usage.
+namespace nostr.nip59
+
+test "gift wrap round trip" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Live } {
+        let alice_sk = nostr.SecretKey.generate()?
+        let bob_sk = nostr.SecretKey.generate()?
+        let signer = nostr.KeySigner.new(move alice_sk)
+        let rumor = nostr.Event.new()
+        rumor.kind = nostr.KindTextNote
+        rumor.content = "secret rumor"
+        rumor.created_at = nostr.Timestamp { secs: 1700000000i64 }
+        rumor.pubkey = signer.public_key()
+        rumor.tags = nostr.Tags { items: [nostr.Tag { items: ["t", "x"] }] }
+        rumor.id = rumor.get_id()
+        let gw = gift_wrap(rumor, bob_sk.public_key(), signer)?
+        assert gw.kind == nostr.KindGiftWrap
+        assert gw.tags.items.len() == 1u64
+        assert gw.tags.items[0].items[1] == bob_sk.public_key().hex()
+        assert gw.verify_signature()
+        let back = gift_unwrap(gw, bob_sk)?
+        assert back.content == "secret rumor"
+        assert back.kind == nostr.KindTextNote
+        assert back.pubkey == signer.public_key()
+        assert back.id == rumor.id
+        assert back.tags.items[0].items[1] == "x"
+    }
+}
+
+test "gift unwrap wrong recipient fails" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Live } {
+        let alice_sk = nostr.SecretKey.generate()?
+        let bob_sk = nostr.SecretKey.generate()?
+        let eve_sk = nostr.SecretKey.generate()?
+        let signer = nostr.KeySigner.new(move alice_sk)
+        let rumor = nostr.Event.new()
+        rumor.kind = nostr.KindTextNote
+        rumor.content = "for bob only"
+        rumor.pubkey = signer.public_key()
+        let gw = gift_wrap(rumor, bob_sk.public_key(), signer)?
+        let outcome: bool = try { gift_unwrap(gw, eve_sk)?; false } catch { Nip59Error.SealDecrypt => true, Nip59Error.SealInvalidJson | Nip59Error.SealBadSignature | Nip59Error.RumorDecrypt | Nip59Error.RumorInvalidJson => false }
+        assert outcome
+    }
+}
+
+test "gift unwrap tampered fails" {
+    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Live } {
+        let alice_sk = nostr.SecretKey.generate()?
+        let bob_sk = nostr.SecretKey.generate()?
+        let signer = nostr.KeySigner.new(move alice_sk)
+        let rumor = nostr.Event.new()
+        rumor.content = "integrity"
+        rumor.pubkey = signer.public_key()
+        let gw = gift_wrap(rumor, bob_sk.public_key(), signer)?
+        gw.content = "${gw.content}A"
+        let outcome: bool = try { gift_unwrap(gw, bob_sk)?; false } catch { Nip59Error.SealDecrypt => true, Nip59Error.SealInvalidJson | Nip59Error.SealBadSignature | Nip59Error.RumorDecrypt | Nip59Error.RumorInvalidJson => false }
+        assert outcome
+    }
+}

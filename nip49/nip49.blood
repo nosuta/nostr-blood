@@ -1,0 +1,297 @@
+// NIP-49 key encryption (ncryptsec): scrypt + XChaCha20-Poly1305 + bech32.
+// Ported from ../nostr/nip49/nip49.go.
+//
+// Password normalization is NFKC as in Go, but the decomposition tables in
+// normalize_data.blood cover only codepoints below U+3000 plus fullwidth
+// forms (generated from Unicode 13 data); other codepoints pass through
+// undecomposed. ASCII passwords — the realistic ncryptsec case — are exact.
+namespace nostr.nip49
+
+/// NIP-49 failures, mirroring the Go error cases.
+@derive(Eq, Copy)
+pub enum Nip49Error {
+    InvalidBech32,
+    WrongPrefix,
+    WrongVersion,
+    /// scrypt parameter or internal crypto failure.
+    KeyDerivation,
+    /// AEAD authentication/open failure (wrong password or corrupt payload).
+    DecryptFailed,
+}
+
+/// Key security byte: the key is known to have been handled insecurely.
+pub const KnownToHaveBeenHandledInsecurely: u8 = 0x00u8
+/// Key security byte: not known to have been handled insecurely.
+pub const NotKnownToHaveBeenHandledInsecurely: u8 = 0x01u8
+/// Key security byte: the client does not track this data.
+pub const ClientDoesNotTrackThisData: u8 = 0x02u8
+
+/// Encrypt a secret key under a password (Go `nip49.Encrypt`).
+/// `logn` is the scrypt log2(N) cost (N = 2^logn, r=8, p=1); `ksb` is one
+/// of the KeySecurityByte constants, bound as AEAD additional data.
+pub fn encrypt(sk: nostr.SecretKey, password: str, logn: u8, ksb: u8) -> str needs { std.sys.Random } fails { Nip49Error, std.os.Errno } {
+    let salt_vec = std.sys.Random.bytes(16u64)?
+    let nonce_vec = std.sys.Random.bytes(24u64)?
+    let salt: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { salt[i] = salt_vec[i] }
+    let nonce24: [u8; 24] = [0u8; 24]
+    for i in 0..24u64 { nonce24[i] = nonce_vec[i] }
+    let key = get_key(password, salt, logn)?
+    let concat = std.bytes.Bytes.new()
+    concat.push_byte(0x02u8)
+    concat.push_byte(logn)
+    concat.push_bytes(salt)
+    concat.push_bytes(nonce24)
+    concat.push_byte(ksb)
+    let sealed = xchacha20_poly1305_seal(key, nonce24, [ksb], sk.bytes())?
+    concat.push_bytes(sealed)
+    nostr.nip19.encode_raw("ncryptsec", concat.view_of())
+}
+
+/// Decrypt an ncryptsec string to a SecretKey (Go `nip49.Decrypt`).
+pub fn decrypt(code: str, password: str) -> nostr.SecretKey fails { Nip49Error } {
+    let data = decrypt_to_bytes(code, password)?
+    match nostr.SecretKey.from_slice(data) {
+        .Some(sk) => sk,
+        .None => fail Nip49Error.DecryptFailed,
+    }
+}
+
+/// Decrypt to raw bytes (Go `nip49.DecryptToBytes`).
+pub fn decrypt_to_bytes(code: str, password: str) -> Vec<u8> fails { Nip49Error } {
+    let (prefix, data) = try { nostr.nip19.decode_raw(code)? } catch {
+        std.Malformed { .. } => fail Nip49Error.InvalidBech32,
+    }
+    if prefix != "ncryptsec" {
+        fail Nip49Error.WrongPrefix
+    }
+    if data.len() < 43u64 {
+        fail Nip49Error.InvalidBech32
+    }
+    if data[0u64] != 0x02u8 {
+        fail Nip49Error.WrongVersion
+    }
+    let logn = data[1u64]
+    let salt: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { salt[i] = data[2u64 + i] }
+    let nonce24: [u8; 24] = [0u8; 24]
+    for i in 0..24u64 { nonce24[i] = data[18u64 + i] }
+    let ad: [u8] = data.view_of()[42u64..43u64]
+    let encrypted_key: [u8] = data.view_of()[43u64..data.len()]
+    let key = get_key(password, salt, logn)?
+    xchacha20_poly1305_open(key, nonce24, ad, encrypted_key)?
+}
+
+priv fn get_key(password: str, salt: [u8; 16], logn: u8) -> [u8; 32] fails { Nip49Error } {
+    let normalized = normalize_nfkc(password)
+    let params = try { std.crypto.ScryptParams.new(logn, 8u32, 1u32)? } catch {
+        std.crypto.ScryptError.InvalidLogN | std.crypto.ScryptError.InvalidBlockSize | std.crypto.ScryptError.InvalidParallelism | std.crypto.ScryptError.MemoryLimitExceeded | std.crypto.ScryptError.EmptyOutput | std.crypto.ScryptError.OutputTooLong => fail Nip49Error.KeyDerivation,
+    }
+    let derived = try { std.crypto.scrypt(normalized, salt, params, 32u64)? } catch {
+        std.crypto.ScryptError.InvalidLogN | std.crypto.ScryptError.InvalidBlockSize | std.crypto.ScryptError.InvalidParallelism | std.crypto.ScryptError.MemoryLimitExceeded | std.crypto.ScryptError.EmptyOutput | std.crypto.ScryptError.OutputTooLong => fail Nip49Error.KeyDerivation,
+    }
+    let wiped = std.crypto.Secret.new(move normalized)
+    std.crypto.Secret.wipe(move wiped)
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { key[i] = derived[i] }
+    key
+}
+
+// --- XChaCha20-Poly1305 (HChaCha20 subkey derivation + ChaCha20-Poly1305) ---
+
+priv fn xchacha20_poly1305_seal(key: [u8; 32], nonce24: [u8; 24], aad: [u8], plain: [u8]) -> Vec<u8> fails { Nip49Error } {
+    let (subkey, nonce12) = xchacha_keys(key, nonce24)
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.chacha20_poly1305_seal(subkey, nonce12, aad, plain, mut out)? } catch {
+        std.crypto.AeadSealError.InputTooLong => fail Nip49Error.KeyDerivation,
+    }
+    out.into_vec()
+}
+
+priv fn xchacha20_poly1305_open(key: [u8; 32], nonce24: [u8; 24], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Nip49Error } {
+    let (subkey, nonce12) = xchacha_keys(key, nonce24)
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.chacha20_poly1305_open(subkey, nonce12, aad, sealed, mut out)? } catch {
+        std.crypto.AeadOpenError.BadTag => fail Nip49Error.DecryptFailed,
+        _ => fail Nip49Error.DecryptFailed,
+    }
+    out.into_vec()
+}
+
+priv fn xchacha_keys(key: [u8; 32], nonce24: [u8; 24]) -> ([u8; 32], [u8; 12]) {
+    let head: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { head[i] = nonce24[i] }
+    let subkey = hchacha20(key, head)
+    let nonce12: [u8; 12] = [0u8; 12]
+    for i in 0..8u64 { nonce12[4u64 + i] = nonce24[16u64 + i] }
+    (subkey, nonce12)
+}
+
+priv fn load32_le(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32()) | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn store32_le(mut b: [u8; 32], at: u64, v: u32) {
+    b[at] = (v & 0xffu32).to_u8()
+    b[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    b[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    b[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn quarter_round(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = (s[d] ^ s[a]).rotate_left(16u32)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = (s[b] ^ s[c]).rotate_left(12u32)
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = (s[d] ^ s[a]).rotate_left(8u32)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = (s[b] ^ s[c]).rotate_left(7u32)
+}
+
+priv fn hchacha20(key: [u8; 32], nonce16: [u8; 16]) -> [u8; 32] {
+    let s: [u32; 16] = [
+        0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32,
+        key[0u64].to_u32(), key[0u64].to_u32(), key[0u64].to_u32(), key[0u64].to_u32(),
+        key[0u64].to_u32(), key[0u64].to_u32(), key[0u64].to_u32(), key[0u64].to_u32(),
+        key[0u64].to_u32(), key[0u64].to_u32(), key[0u64].to_u32(), key[0u64].to_u32(),
+    ]
+    for i in 0..8u64 {
+        s[4u64 + i] = load32_le(key, i * 4u64)
+    }
+    for i in 0..4u64 {
+        s[12u64 + i] = load32_le(nonce16, i * 4u64)
+    }
+    for _ in 0..10u64 {
+        quarter_round(mut s, 0u64, 4u64, 8u64, 12u64)
+        quarter_round(mut s, 1u64, 5u64, 9u64, 13u64)
+        quarter_round(mut s, 2u64, 6u64, 10u64, 14u64)
+        quarter_round(mut s, 3u64, 7u64, 11u64, 15u64)
+        quarter_round(mut s, 0u64, 5u64, 10u64, 15u64)
+        quarter_round(mut s, 1u64, 6u64, 11u64, 12u64)
+        quarter_round(mut s, 2u64, 7u64, 8u64, 13u64)
+        quarter_round(mut s, 3u64, 4u64, 9u64, 14u64)
+    }
+    let out: [u8; 32] = [0u8; 32]
+    store32_le(mut out, 0u64, s[0u64])
+    store32_le(mut out, 4u64, s[1u64])
+    store32_le(mut out, 8u64, s[2u64])
+    store32_le(mut out, 12u64, s[3u64])
+    store32_le(mut out, 16u64, s[12u64])
+    store32_le(mut out, 20u64, s[13u64])
+    store32_le(mut out, 24u64, s[14u64])
+    store32_le(mut out, 28u64, s[15u64])
+    out
+}
+
+// --- NFKC normalization (restricted tables, see normalize_data.blood) ---
+
+/// NFKC-normalize `s` and return its UTF-8 bytes.
+priv fn normalize_nfkc(s: str) -> Vec<u8> {
+    let decomposed: Vec<u32> = []
+    for cp in s.chars() {
+        decompose_into(cp, mut decomposed)
+    }
+    canonical_order(mut decomposed)
+    let composed = compose_all(decomposed)
+    let out = std.bytes.Bytes.new()
+    for cp in composed {
+        push_utf8(mut out, cp)
+    }
+    out.into_vec()
+}
+
+priv fn decompose_into(cp: u32, mut out: Vec<u32>) {
+    if cp >= 0xAC00u32 && cp < 0xD7A4u32 {
+        let s_index = cp - 0xAC00u32
+        let l = 0x1100u32 + (s_index / 588u32)
+        let v = 0x1161u32 + ((s_index % 588u32) / 28u32)
+        let t = s_index % 28u32
+        out.push(l)
+        out.push(v)
+        if t != 0u32 {
+            out.push(0x11A7u32 + t)
+        }
+        return
+    }
+    match decomposition_of(cp) {
+        .Some(parts) => {
+            for p in parts {
+                decompose_into(p, mut out)
+            }
+        }
+        .None => { out.push(cp) },
+    }
+}
+
+priv fn canonical_order(mut cps: Vec<u32>) {
+    let i: u64 = 1u64
+    while i < cps.len() {
+        let cc = combining_class(cps[i])
+        let j = i
+        while j > 0u64 {
+            let prev_cc = combining_class(cps[j - 1u64])
+            if cc == 0u8 || prev_cc <= cc {
+                break
+            }
+            let tmp = cps[j - 1u64]
+            cps[j - 1u64] = cps[j]
+            cps[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn compose_all(cps: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let last_starter: i64 = -1i64
+    let last_cc: u8 = 0u8
+    for cp in cps {
+        let cc = combining_class(cp)
+        let composed = false
+        if last_starter >= 0i64 && (last_cc == 0u8 || last_cc < cc) {
+            let idx = last_starter.to_u64()
+            if compose_pair(out[idx], cp) is .Some(c) {
+                out[idx] = c
+                composed = true
+            }
+        }
+        if !composed {
+            out.push(cp)
+            if cc == 0u8 {
+                last_starter = (out.len() - 1u64).to_i64()
+            }
+            last_cc = cc
+        }
+    }
+    out
+}
+
+priv fn compose_pair(a: u32, b: u32) -> Option<u32> {
+    if a >= 0x1100u32 && a <= 0x1112u32 && b >= 0x1161u32 && b <= 0x1175u32 {
+        return .Some(0xAC00u32 + (((a - 0x1100u32) * 21u32) + (b - 0x1161u32)) * 28u32)
+    }
+    if a >= 0xAC00u32 && a < 0xD7A4u32 && (a - 0xAC00u32) % 28u32 == 0u32 && b >= 0x11A8u32 && b <= 0x11C2u32 {
+        return .Some(a + (b - 0x11A7u32))
+    }
+    compose_pair_table(a, b)
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte(((cp & 0x3Fu32) | 0x80u32).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((((cp >> 6u32) & 0x3Fu32) | 0x80u32).to_u8())
+        out.push_byte(((cp & 0x3Fu32) | 0x80u32).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((((cp >> 12u32) & 0x3Fu32) | 0x80u32).to_u8())
+        out.push_byte((((cp >> 6u32) & 0x3Fu32) | 0x80u32).to_u8())
+        out.push_byte(((cp & 0x3Fu32) | 0x80u32).to_u8())
+    }
+}

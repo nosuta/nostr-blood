@@ -1,0 +1,80 @@
+// NIP-59 gift wrapping (seal + gift-wrap). Ported from
+// ../nostr/nip59/nip59.go, taking an explicit KeySigner instead of Go's
+// encrypt/sign closures (and no pre-sign modify hook).
+namespace nostr.nip59
+
+/// Gift-unwrap failures, mirroring the Go error sites.
+@derive(Eq, Copy)
+pub enum Nip59Error {
+    SealDecrypt,
+    SealInvalidJson,
+    SealBadSignature,
+    RumorDecrypt,
+    RumorInvalidJson,
+}
+
+/// Wrap a rumor for `recipient` (Go `GiftWrap`): seal it to the sender,
+/// then gift-wrap the seal under a fresh random nonce key. The seal and
+/// gift-wrap timestamps are randomized up to 6 hours into the past.
+pub fn gift_wrap(rumor: nostr.Event, recipient: nostr.PubKey, signer: nostr.KeySigner) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock } fails { nostr.nip44.Nip44Error, std.os.Errno, std.Malformed } {
+    let rumor_owned = rumor.clone()
+    rumor_owned.sig = nostr.ZeroSig
+    let seal_ct = signer.encrypt(rumor_owned.to_json(), recipient)?
+    let seal = nostr.Event.new()
+    seal.kind = nostr.KindSeal
+    seal.content = seal_ct
+    seal.created_at = randomized_past()?
+    seal.tags = nostr.Tags { items: [] }
+    signer.sign_event(mut seal)?
+    let nonce_sk = nostr.SecretKey.generate()?
+    let temp_ck = nostr.nip44.generate_conversation_key(recipient, nonce_sk)?
+    let gw_ct = nostr.nip44.encrypt(seal.to_json(), temp_ck, .None)?
+    let gw = nostr.Event.new()
+    gw.kind = nostr.KindGiftWrap
+    gw.content = gw_ct
+    gw.created_at = randomized_past()?
+    gw.tags = nostr.Tags { items: [nostr.Tag { items: ["p", recipient.hex()] }] }
+    gw.sign(nonce_sk)?
+    nonce_sk.wipe()
+    gw
+}
+
+/// Unwrap a gift-wrap with the recipient's secret key (Go `GiftUnwrap`).
+pub fn gift_unwrap(gw: nostr.Event, recipient_sk: nostr.SecretKey) -> nostr.Event needs { nostr.Shim } fails { Nip59Error } {
+    let ck1 = try { nostr.nip44.generate_conversation_key(gw.pubkey, recipient_sk)? } catch {
+        nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.KeyDerivation | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding => fail Nip59Error.SealDecrypt,
+    }
+    let jseal = try { nostr.nip44.decrypt(gw.content, ck1)? } catch {
+        nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.KeyDerivation | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding => fail Nip59Error.SealDecrypt,
+    }
+    let seal = try { nostr.Event.from_json(jseal)? } catch {
+        std.json.Bad { .. } => fail Nip59Error.SealInvalidJson,
+        std.Malformed { .. } => fail Nip59Error.SealInvalidJson,
+    }
+    if !seal.verify_signature() {
+        fail Nip59Error.SealBadSignature
+    }
+    let ck2 = try { nostr.nip44.generate_conversation_key(seal.pubkey, recipient_sk)? } catch {
+        nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.KeyDerivation | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding => fail Nip59Error.RumorDecrypt,
+    }
+    let jrumor = try { nostr.nip44.decrypt(seal.content, ck2)? } catch {
+        nostr.nip44.Nip44Error.InvalidPrivateKey | nostr.nip44.Nip44Error.InvalidPublicKey | nostr.nip44.Nip44Error.KeyDerivation | nostr.nip44.Nip44Error.EmptyPlaintext | nostr.nip44.Nip44Error.InvalidPayloadLength | nostr.nip44.Nip44Error.InvalidDataLength | nostr.nip44.Nip44Error.UnknownVersion | nostr.nip44.Nip44Error.InvalidBase64 | nostr.nip44.Nip44Error.InvalidHmac | nostr.nip44.Nip44Error.InvalidPadding => fail Nip59Error.RumorDecrypt,
+    }
+    let rumor = try { nostr.Event.from_json(jrumor)? } catch {
+        std.json.Bad { .. } => fail Nip59Error.RumorInvalidJson,
+        std.Malformed { .. } => fail Nip59Error.RumorInvalidJson,
+    }
+    rumor.pubkey = seal.pubkey
+    rumor.id = rumor.get_id()
+    rumor
+}
+
+priv fn randomized_past() -> nostr.Timestamp needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let v = std.sys.Random.bytes(8u64)?
+    let n: u64 = 0u64
+    for b in v {
+        n = (n << 8u64) | b.to_u64()
+    }
+    let offset = ((n % 600u64) * 60u64).to_i64()
+    nostr.Timestamp { secs: nostr.Timestamp.now().secs - offset }
+}

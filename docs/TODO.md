@@ -63,20 +63,26 @@ then transport, then the long tail of NIPs, web last.
 
 ## Phase 3 — ECDH and encrypted NIPs
 
-- [ ] **ECDH shim**: shared secret = affine X coordinate (32B BE) of
+- [x] **ECDH shim**: shared secret = affine X coordinate (32B BE) of
       `sk * pubpoint` (per Go `nip44.computeSharedSecret` / nip04).
-      Options: (a) add matching-version upstream `modules/ecdh` (master is
-      incompatible with the vendored core — version must match),
-      (b) custom shim using internal `ecmult_const` + raw-X hash,
-      (c) pure-Blood point multiplication. Gate: byte-identical shared
-      secrets vs Go vectors for nip04 and nip44.
-- [ ] nip44 v2 (HKDF-SHA256 extract/expand + ChaCha20 + HMAC-SHA256,
-      padding rules) — vectors from `../nostr/nip44`.
-- [ ] nip04 (AES-256-CBC — verify Blood std has CBC or implement via
-      `std.crypto` AES block primitive), nip17 + nip59 giftwrap seal/open.
-- [ ] nip49 (scrypt-based key encryption — confirm Blood std scrypt
-      availability; argon2 exists, scrypt TBD) and nip06 (BIP39 wordlist
-      embedding — resolve Blood asset embedding; BIP32 derivation).
+      Route taken: public-API variant of (b) — `shim_ecdh` parses the x-only
+      pubkey at even Y, multiplies with `ec_pubkey_tweak_mul`, and serializes
+      x-only (the raw X coordinate; never libsecp256k1's default ECDH hash).
+      Gate passed: byte-identical shared secrets vs Go vectors for nip04
+      (nostr-tools payload) and nip44 (all conversation-key vectors).
+- [x] nip44 v2 (HKDF-SHA256 extract/expand + ChaCha20 + HMAC-SHA256,
+      padding rules) — all 101 Go vectors from `../nostr/nip44/nip44_test.go`
+      ported (the 10MB large-payload test omitted; CryptLong covers 64KiB).
+- [x] nip04 (AES-256-CBC implemented in pure Blood — std exposes AES only
+      via GCM; FIPS-197 vector + Go nostr-tools vector pass), nip17
+      `prepare_message` core + nip59 giftwrap seal/open (`gift_wrap` /
+      `gift_unwrap` on KeySigner). Pool publish/listen halves are Phase 4.
+- [x] nip49 (`nip49/`: std scrypt confirmed available, XChaCha20-Poly1305
+      built on HChaCha20 + std ChaCha20-Poly1305; NFKC via generated
+      decomposition tables restricted to < U+3000 + fullwidth, Hangul
+      algorithmic) and nip06 (`nip06/`: BIP39 English wordlist generated
+      into `wordlist.blood` match tables; BIP32 m/44'/1237'/0/0/0 via
+      HMAC-SHA512 + shim `privkey_tweak_add`, vectors measured from Go).
 
 ## Phase 4 — Relay transport (native)
 

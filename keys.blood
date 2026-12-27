@@ -197,3 +197,31 @@ pub fn KeySigner.sign_event(ks: KeySigner, mut evt: Event) -> () needs { Shim, s
 pub fn KeySigner.wipe(mut ks: KeySigner) {
     ks.secret.wipe()
 }
+
+/// The ECDH shared secret = affine X coordinate (32 bytes, big-endian) of
+/// `sk * pubpoint` with the x-only pubkey decompressed at even Y (Go
+/// nip44.computeSharedSecret / nip04.ComputeSharedSecret; AGENTS.md
+/// invariant). None when the pubkey is not a valid point or sk is an
+/// invalid scalar for the tweak multiply.
+pub fn shared_secret_x(pub: PubKey, sk: SecretKey) -> Option<[u8; 32]> needs { Shim } {
+    let out: [u8; 32] = [0u8; 32]
+    if Shim.ecdh(pub.bytes, sk.bytes, mut out) == 1i32 {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Encrypt a plaintext for `recipient` with the signer's key (Go
+/// `keyer.KeySigner.Encrypt`, conversation keys derived per call here
+/// rather than cached).
+pub fn KeySigner.encrypt(ks: KeySigner, plaintext: str, recipient: PubKey) -> str needs { Shim, std.sys.Random } fails { nostr.nip44.Nip44Error, std.os.Errno } {
+    let ck = nostr.nip44.generate_conversation_key(recipient, ks.secret)?
+    nostr.nip44.encrypt(plaintext, ck, .None)?
+}
+
+/// Decrypt a ciphertext from `sender` (Go `keyer.KeySigner.Decrypt`).
+pub fn KeySigner.decrypt(ks: KeySigner, b64_ciphertext: str, sender: PubKey) -> str needs { Shim } fails { nostr.nip44.Nip44Error } {
+    let ck = nostr.nip44.generate_conversation_key(sender, ks.secret)?
+    nostr.nip44.decrypt(b64_ciphertext, ck)?
+}

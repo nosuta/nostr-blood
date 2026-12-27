@@ -1,0 +1,54 @@
+// Ported from ../nostr/nip04/nip04_test.go, plus the FIPS-197 AES-256
+// block vector for the pure-Blood block primitive.
+namespace nostr.nip04
+
+test "aes256 block fips197 vector" {
+    let key: [u8; 32] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8]
+    let plain: [u8; 16] = [0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8]
+    let enc = aes256_encrypt_block(key, plain)
+    assert nostr.hex_encode(enc) == "8ea2b7ca516745bfeafc49904b496089"
+    assert aes256_decrypt_block(key, enc) == plain
+}
+
+test "shared keys are the same" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        for _ in 0..100u64 {
+            let sk1 = nostr.SecretKey.generate()?
+            let sk2 = nostr.SecretKey.generate()?
+            let ss1 = compute_shared_secret(sk2.public_key(), sk1)?
+            let ss2 = compute_shared_secret(sk1.public_key(), sk2)?
+            assert ss1 == ss2
+        }
+    }
+}
+
+test "encryption and decryption" {
+    provide { std.sys.Random.Live } {
+        let shared_secret: [u8; 32] = [0u8; 32]
+        let message = "hello hello"
+        let ciphertext = encrypt(message, shared_secret)?
+        assert decrypt(ciphertext, shared_secret)? == message
+    }
+}
+
+test "encryption and decryption with multiple lengths" {
+    provide { std.sys.Random.Live } {
+        let shared_secret: [u8; 32] = [0u8; 32]
+        for i in 0..150u64 {
+            let message = ""
+            for _ in 0..i { message.push("a") }
+            let ciphertext = encrypt(message, shared_secret)?
+            assert decrypt(ciphertext, shared_secret)? == message
+        }
+    }
+}
+
+test "nostr tools compatibility" {
+    provide { nostr.Shim } {
+        let sk1 = nostr.SecretKey.from_slice(nostr.hex_decode("92996316beebf94171065a714cbf164d1f56d7ad9b35b329d9fc97535bf25352")?) ?? nostr.SecretKey.zero()
+        let sk2 = nostr.SecretKey.from_slice(nostr.hex_decode("591c0c249adfb9346f8d37dfeed65725e2eea1d7a6e99fa503342f367138de84")?) ?? nostr.SecretKey.zero()
+        let shared = compute_shared_secret(sk2.public_key(), sk1)?
+        let plaintext = decrypt("A+fRnU4aXS4kbTLfowqAww==?iv=QFYUrl5or/n/qamY79ze0A==", shared)?
+        assert plaintext == "hello"
+    }
+}

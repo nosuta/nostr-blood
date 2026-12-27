@@ -5,7 +5,7 @@ Package {
     // root-only and lives there. Standalone checkouts without that
     // workspace run unpinned.
     ffi: Ffi {
-        symbols: ["shim_pubkey", "shim_pubkey_parse", "shim_schnorr_sign", "shim_schnorr_verify", "spike_check"]
+        symbols: ["shim_pubkey", "shim_pubkey_parse", "shim_pubkey_compressed", "shim_ecdh", "shim_privkey_tweak_add", "shim_schnorr_sign", "shim_schnorr_verify", "spike_check"]
         common: Link {
             c_sources: [
                 "csrc/shim.c",

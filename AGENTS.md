@@ -79,10 +79,11 @@ vectors define correctness.
 - Blood rejects absolute paths in `c_flags`; SDK-specific flags (wasi sysroot
   includes) go through a `BLOOD_CC` wrapper named `clang`, never `c_flags`.
 - The vendored tree has **no ecdh module**. Upstream master's module does not
-  compile against this older core (version mismatch errors). Either add the
-  matching-version module or implement ECDH in the shim via internal
-  `ecmult_const` with a raw-X hash function. Verify byte-identity against
-  the Go vectors either way.
+  compile against this older core (version mismatch errors). ECDH is
+  implemented in the shim (`shim_ecdh`) with public APIs only:
+  `ec_pubkey_parse` (0x02||x) → `ec_pubkey_tweak_mul` → x-only serialize,
+  which yields the raw affine X coordinate. Verified byte-identical against
+  the Go nip04/nip44 vectors.
 - Slice ABI reminder: a Blood `[u8]` parameter crosses to C as `(ptr, len)`
   pairs; `@ptr` parameters are a flat pointer. Keep the C signatures and the
   `extern service` declarations in lockstep.
