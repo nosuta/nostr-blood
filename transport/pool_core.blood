@@ -25,6 +25,12 @@ pub enum PoolOut {
     /// A frame the relay core could not parse as a nostr envelope,
     /// carried verbatim (e.g. NIP-77 NEG-* protocol messages).
     Unknown { relay_url: str, text: str },
+    /// A shell-level one-shot fetch completed. Produced by shells, not
+    /// by feed translation: for a pool fetch (status 1 = all relays
+    /// EOSEd, 0 = timeout/closed) `events` carries the collected
+    /// events; for a plain HTTP fetch (status = HTTP status, 0 =
+    /// transport failure) `body` carries the response text.
+    FetchDone { fetch_id: i64, status: i64, body: str, events: Vec<nostr.Event> },
 }
 
 /// A publish result for one relay (Go `PublishResult`).
@@ -272,19 +278,46 @@ pub fn PoolCore.subscribe_actions(mut pool: PoolCore, urls: Vec<str>, filter: no
     let out: Vec<(str, str)> = []
     for url in usable {
         let nm = nostr.normalize_url(url)
-        if pool.relays.get_cloned(nm) is .Some(core) {
-            if core.is_connected() {
-                let (relay_serial, frame) = core.subscribe(filter, label, false, eose_timeout_ms, now_ms)
-                pool.relays.insert(nm.clone(), core)
-                if pool.subs.get_cloned(serial) is .Some(mut_ps) {
-                    mut_ps.relay_serials.insert(nm.clone(), relay_serial)
-                    pool.subs.insert(serial, mut_ps)
-                }
-                out.push((nm, frame))
-            }
+        let frame_opt = pool.subscribe_relay_in(serial, nm, filter, label, eose_timeout_ms, now_ms)
+        if frame_opt is .Some(frame) {
+            out.push((nm, frame))
         }
     }
     (serial, out)
+}
+
+/// Register one connected relay into an existing pool subscription and
+/// return its REQ frame. For shells whose sockets open after the
+/// subscription was created (the web shell): `subscribe_actions` only
+/// reaches relays connected at subscribe time. Returns None when the
+/// serial is unknown, the relay is already registered, or the relay is
+/// not connected.
+pub fn PoolCore.attach_sub_relay(mut pool: PoolCore, serial: i64, url: str, filter: nostr.Filter, label: str, eose_timeout_ms: u64, now_ms: u64) -> Option<str> {
+    let nm = nostr.normalize_url(url)
+    match pool.subs.get_view(serial) {
+        .Some(sub) => {
+            if sub.relay_serials.contains(nm.clone()) {
+                return .None
+            }
+        },
+        .None => return .None,
+    }
+    pool.subscribe_relay_in(serial, nm, filter, label, eose_timeout_ms, now_ms)
+}
+
+priv fn PoolCore.subscribe_relay_in(mut pool: PoolCore, serial: i64, nm: str, filter: nostr.Filter, label: str, eose_timeout_ms: u64, now_ms: u64) -> Option<str> {
+    if pool.relays.get_cloned(nm.clone()) is .Some(core) {
+        if core.is_connected() {
+            let (relay_serial, frame) = core.subscribe(filter, label, false, eose_timeout_ms, now_ms)
+            pool.relays.insert(nm.clone(), core)
+            if pool.subs.get_cloned(serial) is .Some(mut_ps) {
+                mut_ps.relay_serials.insert(nm.clone(), relay_serial)
+                pool.subs.insert(serial, mut_ps)
+            }
+            return .Some(frame)
+        }
+    }
+    .None
 }
 
 /// Close a pool subscription everywhere; returns CLOSE frames to send.

@@ -1,0 +1,688 @@
+// Delivery-driven web pool shell over PoolCore: the wasm counterpart of
+// pool_shell.blood's native Pool. A JS host owns the actual WebSockets
+// and fetch (docs/WEB_HOST_CONTRACT.md); this shell owns all protocol
+// state (PoolCore, connection bookkeeping, queued frames, pending
+// fetches) and drives the host through the JsHost extern service. It is
+// single-threaded and pump/delivery-driven: every `deliver_*`/`pump`
+// call makes all progress it can before returning, and host actions are
+// executed synchronously through JsHost imports.
+//
+// State persistence across wasm export calls is the caller's concern
+// (transport/web_exports.blood boxes this struct with std.hot); the
+// plain functions here are also directly usable/testable natively with
+// the recording C stubs in csrc/host_stub.c.
+namespace nostr.transport
+
+/// The JS host boundary (implemented by web/host.js on wasm, by
+/// csrc/host_stub.c natively). Return 0 = accepted; async failures come
+/// back as deliver_close/fail_fetch, never as exceptions into wasm.
+/// `random` fills exactly `n` bytes and returns the count written.
+shareable extern service JsHost {
+    fn open(conn_id: i64, url: [u8]) -> i32 = "host_open"
+    fn send_text(conn_id: i64, text: [u8]) -> i32 = "host_send_text"
+    fn ping(conn_id: i64) -> i32 = "host_ping"
+    fn close(conn_id: i64, code: u32, reason: [u8]) -> i32 = "host_close"
+    fn fetch(fetch_id: i64, url: [u8], headers: [u8], body: [u8]) -> i32 = "host_fetch"
+    fn random(n: u64, @ptr mut out: [u8]) -> i64 = "host_random"
+    fn now_ms() -> u64 = "host_now_ms"
+}
+
+/// The Random service layer backed by the host's entropy source
+/// (crypto.getRandomValues in the browser). Signing aux randomness must
+/// come from here — never a fixed or zero source.
+pub layer JsRandom: std.sys.Random needs { JsHost } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0..n {
+            buf.push(0u8)
+        }
+        let got = JsHost.random(n, mut buf.view_of_mut())
+        if got != n.to_i64() {
+            fail std.os.Errno { code: 5 }
+        }
+        buf
+    }
+}
+
+/// One host-side socket as the shell sees it.
+pub struct WebConn {
+    pub url: str,
+    pub open: bool,
+}
+
+/// A subscription registered while its relay was still connecting;
+/// attached to the pool subscription when the socket opens.
+pub struct WebPendingSub {
+    pub serial: i64,
+    pub url: str,
+    pub filter: nostr.Filter,
+    pub label: str,
+    pub timeout_ms: u64,
+}
+
+/// A pending shell fetch. `serial` is the pool subscription serial for
+/// relay fetches, or -1 for plain HTTP fetches (events then unused).
+pub struct WebFetch {
+    pub deadline_ms: u64,
+    pub serial: i64,
+    pub events: Vec<nostr.Event>,
+}
+
+/// The web shell state: one PoolCore plus the host bookkeeping around
+/// it. Boxes whole with std.hot (web_exports.blood), so every field is
+/// plain data.
+pub struct WebShell {
+    pub pool: nostr.transport.PoolCore,
+    pub conns: Map<i64, nostr.transport.WebConn>,
+    pub by_url: Map<str, i64>,
+    pub queued: Map<i64, Vec<str>>,
+    pub pending_subs: Vec<nostr.transport.WebPendingSub>,
+    pub pending_outs: Vec<nostr.transport.PoolOut>,
+    pub fetches: Map<i64, nostr.transport.WebFetch>,
+    pub auth_key: Option<nostr.SecretKey>,
+    pub next_conn: i64,
+    pub next_fetch: i64,
+}
+
+pub fn WebShell.new() -> WebShell {
+    WebShell {
+        pool: nostr.transport.PoolCore.new(),
+        conns: Map.new(),
+        by_url: Map.new(),
+        queued: Map.new(),
+        pending_subs: [],
+        pending_outs: [],
+        fetches: Map.new(),
+        auth_key: .None,
+        next_conn: 1i64,
+        next_fetch: 1i64,
+    }
+}
+
+pub fn WebShell.set_auth_key(mut shell: WebShell, move key: nostr.SecretKey) {
+    shell.auth_key = .Some(move key)
+}
+
+/// Whether the shell has an open (or connecting) socket for `url`.
+pub fn WebShell.conn_id_for(shell: WebShell, url: str) -> Option<i64> {
+    shell.by_url.get_cloned(nostr.normalize_url(url))
+}
+
+priv fn WebShell.conn_is_open(shell: WebShell, url: str) -> bool {
+    match shell.conn_id_for(url) {
+        .Some(conn_id) => match shell.conns.get_view(conn_id) {
+            .Some(conn) => conn.open,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Initiate a connection to `url` (Go `EnsureRelay`, web form): returns
+/// true when the relay is connected or connecting, false on cooldown or
+/// an invalid URL. Completion arrives via deliver_open.
+pub fn WebShell.connect(mut shell: WebShell, url: str, now_ms: u64) -> bool needs { JsHost } {
+    let nm = nostr.normalize_url(url)
+    if nm == "" {
+        return false
+    }
+    if shell.by_url.contains(nm.clone()) {
+        return true
+    }
+    match shell.pool.ensure_action(nm, now_ms) {
+        .Existing => true,
+        .CoolingDown { .. } => false,
+        .NeedConnect => {
+            let conn_id = shell.next_conn
+            shell.next_conn += 1i64
+            shell.by_url.insert(nm.clone(), conn_id)
+            shell.conns.insert(conn_id, nostr.transport.WebConn { url: nm.clone(), open: false })
+            shell.queued.insert(conn_id, [])
+            let _rc = JsHost.open(conn_id, nm)
+            true
+        },
+    }
+}
+
+priv fn WebShell.send_frame(mut shell: WebShell, conn_id: i64, frame: str) needs { JsHost } {
+    let is_open = match shell.conns.get_view(conn_id) {
+        .Some(conn) => conn.open,
+        .None => false,
+    }
+    if is_open {
+        let _rc = JsHost.send_text(conn_id, frame)
+    } else if shell.conns.contains(conn_id) {
+        let frames = match shell.queued.get_cloned(conn_id) {
+            .Some(fs) => {
+                fs.push(frame.clone())
+                fs
+            },
+            .None => {
+                let fs: Vec<str> = []
+                fs.push(frame.clone())
+                fs
+            },
+        }
+        shell.queued.insert(conn_id, frames)
+    }
+}
+
+priv fn WebShell.execute_actions(mut shell: WebShell, conn_id: i64, actions: Vec<nostr.transport.Action>) needs { JsHost } {
+    for action in actions {
+        match action {
+            .SendText(text) => shell.send_frame(conn_id, text),
+            .Ping => {
+                let _rc = JsHost.ping(conn_id)
+            },
+            .Close { code, reason } => {
+                let _rc = JsHost.close(conn_id, code.to_u32(), reason)
+            },
+        }
+    }
+}
+
+priv fn web_event_frame(evt: nostr.Event) -> str {
+    let s = "[\"EVENT\","
+    s.push(evt.to_json())
+    s.push("]")
+    s
+}
+
+/// Publish to the given relays, initiating connections as needed.
+/// Frames for still-connecting relays are queued and flushed on
+/// deliver_open. Returns how many relays accepted the event.
+pub fn WebShell.publish(mut shell: WebShell, urls: Vec<str>, event: nostr.Event, now_ms: u64) -> i64 needs { JsHost } {
+    let usable: Vec<str> = []
+    for url in urls {
+        if shell.connect(url, now_ms) {
+            usable.push(url.clone())
+        }
+    }
+    let accepted: i64 = 0i64
+    let actions = shell.pool.publish_actions(usable, event, now_ms)
+    let sent_to: Vec<str> = []
+    for pair in actions {
+        sent_to.push(pair.0.clone())
+        if shell.conn_id_for(pair.0) is .Some(conn_id) {
+            shell.send_frame(conn_id, pair.1)
+            accepted += 1i64
+        }
+    }
+    // Relays that are connecting have no core in the pool yet, so
+    // publish_actions produced no frame for them: queue it directly.
+    let queued_frame = web_event_frame(event)
+    for url in usable {
+        let nm = nostr.normalize_url(url)
+        let already = false
+        for s in sent_to {
+            if s == nm {
+                already = true
+            }
+        }
+        if !already {
+            if shell.conn_id_for(nm) is .Some(conn_id) {
+                shell.send_frame(conn_id, queued_frame)
+                accepted += 1i64
+            }
+        }
+    }
+    accepted
+}
+
+/// Open a pool subscription across the given relays, initiating
+/// connections as needed. Relays still connecting get their REQ via
+/// attach_sub_relay when they open. Returns the pool serial.
+pub fn WebShell.subscribe(mut shell: WebShell, urls: Vec<str>, filter: nostr.Filter, label: str, timeout_ms: u64, now_ms: u64) -> i64 needs { JsHost } {
+    let connected_urls: Vec<str> = []
+    let connecting_urls: Vec<str> = []
+    for url in urls {
+        if shell.connect(url, now_ms) {
+            if shell.conn_is_open(url) {
+                connected_urls.push(url.clone())
+            } else {
+                connecting_urls.push(nostr.normalize_url(url))
+            }
+        }
+    }
+    let (serial, actions) = shell.pool.subscribe_actions(connected_urls, filter, label, timeout_ms, now_ms)
+    for pair in actions {
+        if shell.conn_id_for(pair.0) is .Some(conn_id) {
+            shell.send_frame(conn_id, pair.1)
+        }
+    }
+    for nm in connecting_urls {
+        shell.pending_subs.push(nostr.transport.WebPendingSub { serial, url: nm.clone(), filter: filter.clone(), label: label.clone(), timeout_ms })
+    }
+    serial
+}
+
+/// Close a pool subscription everywhere (CLOSE frames to open relays;
+/// pending subscriptions are dropped).
+pub fn WebShell.unsubscribe(mut shell: WebShell, serial: i64) needs { JsHost } {
+    let actions = shell.pool.unsubscribe_actions(serial)
+    for pair in actions {
+        if shell.conn_id_for(pair.0) is .Some(conn_id) {
+            shell.send_frame(conn_id, pair.1)
+        }
+    }
+    let kept: Vec<nostr.transport.WebPendingSub> = []
+    for i in 0..shell.pending_subs.len() {
+        let ps = shell.pending_subs[i].clone()
+        if ps.serial != serial {
+            kept.push(ps)
+        }
+    }
+    shell.pending_subs = kept
+}
+
+/// Drain queued pool outs (the web analogue of Pool.poll, minus reads:
+/// deliveries only happen inside deliver_*/pump calls).
+pub fn WebShell.poll(mut shell: WebShell) -> Vec<nostr.transport.PoolOut> {
+    std.mem.take(mut shell.pending_outs)
+}
+
+priv fn WebShell.fetch_id_for_serial(shell: WebShell, serial: i64) -> Option<i64> {
+    for fid in shell.fetches.keys_view() {
+        if shell.fetches.get_view(fid) is .Some(f) {
+            if f.serial == serial {
+                return .Some(fid)
+            }
+        }
+    }
+    .None
+}
+
+priv fn WebShell.finish_pool_fetch(mut shell: WebShell, fetch_id: i64, status: i64) needs { JsHost } {
+    let fetch = match shell.fetches.remove(fetch_id) {
+        .Some(f) => f,
+        .None => return,
+    }
+    if fetch.serial >= 0i64 {
+        let actions = shell.pool.unsubscribe_actions(fetch.serial)
+        for pair in actions {
+            if shell.conn_id_for(pair.0) is .Some(conn_id) {
+                shell.send_frame(conn_id, pair.1)
+            }
+        }
+        shell.pending_outs.push(nostr.transport.PoolOut.FetchDone { fetch_id, status, body: "", events: fetch.events.clone() })
+    }
+}
+
+/// Route pool outs: AUTH challenges are answered in place (and still
+/// queued, as in the native shell), fetch-owned Event/EOSE/Closed outs
+/// are consumed by the fetch state machines, everything else queues
+/// for poll.
+priv fn WebShell.process_outs(mut shell: WebShell, move outs: Vec<nostr.transport.PoolOut>, now_ms: u64) needs { JsHost, nostr.Shim, std.sys.Random } {
+    for out in move outs {
+        match out.clone() {
+            .AuthChallenge { relay_url, challenge } => {
+                shell.respond_auth(relay_url, challenge, now_ms)
+                shell.pending_outs.push(nostr.transport.PoolOut.AuthChallenge { relay_url, challenge })
+            },
+            .Event { pool_serial: .Some(serial), relay_url, event } => {
+                match shell.fetch_id_for_serial(serial) {
+                    .Some(fid) => {
+                        if shell.fetches.get_cloned(fid) is .Some(f2) {
+                            f2.events.push(event.clone())
+                            shell.fetches.insert(fid, f2)
+                        }
+                    },
+                    .None => shell.pending_outs.push(nostr.transport.PoolOut.Event { pool_serial: .Some(serial), relay_url, event }),
+                }
+            },
+            .Eose { pool_serial, relay_url, hint, all_eosed } => {
+                match shell.fetch_id_for_serial(pool_serial) {
+                    .Some(fid) => {
+                        if all_eosed {
+                            shell.finish_pool_fetch(fid, 1i64)
+                        }
+                    },
+                    .None => shell.pending_outs.push(nostr.transport.PoolOut.Eose { pool_serial, relay_url, hint, all_eosed }),
+                }
+            },
+            .Closed { pool_serial: .Some(serial), relay_url, reason } => {
+                if shell.fetch_id_for_serial(serial) is .None {
+                    shell.pending_outs.push(nostr.transport.PoolOut.Closed { pool_serial: .Some(serial), relay_url, reason })
+                }
+            },
+            _ => shell.pending_outs.push(out),
+        }
+    }
+}
+
+priv fn WebShell.respond_auth(mut shell: WebShell, url: str, challenge: str, now_ms: u64) needs { JsHost, nostr.Shim, std.sys.Random } {
+    let key_bytes = match shell.auth_key {
+        .Some(key) => key.bytes(),
+        .None => return,
+    }
+    let key = match nostr.SecretKey.from_slice(key_bytes) {
+        .Some(k) => k,
+        .None => return,
+    }
+    let conn_id = match shell.conn_id_for(url) {
+        .Some(id) => id,
+        .None => return,
+    }
+    if shell.pool.auth_cached(url, challenge, now_ms) is .Some(cached) {
+        if shell.pool.submit_auth(url, cached) is .Some(frame) {
+            shell.send_frame(conn_id, frame)
+        }
+        return
+    }
+    let evt = match shell.pool.make_auth_event(url, nostr.Timestamp { secs: (now_ms / 1000u64).to_i64() }) {
+        .Some(e) => e,
+        .None => return,
+    }
+    let signed = evt.clone()
+    let ok: bool = try { signed.sign(key)?; true } catch {
+        std.Malformed { .. } => false,
+        std.os.Errno { .. } => false,
+    }
+    if !ok {
+        return
+    }
+    shell.pool.record_auth(url, challenge, signed, now_ms)
+    if shell.pool.submit_auth(url, signed) is .Some(frame) {
+        shell.send_frame(conn_id, frame)
+    }
+}
+
+/// Socket opened: attach the relay core, register subscriptions that
+/// were opened while connecting, and flush queued frames.
+pub fn WebShell.deliver_open(mut shell: WebShell, conn_id: i64, now_ms: u64) needs { JsHost } {
+    let conn = match shell.conns.get_cloned(conn_id) {
+        .Some(c) => c,
+        .None => return,
+    }
+    if conn.open {
+        return
+    }
+    let url = conn.url.clone()
+    shell.conns.insert(conn_id, nostr.transport.WebConn { url: url.clone(), open: true })
+    let core = nostr.transport.RelayCore.new(url)
+    core.mark_open(now_ms)
+    shell.pool.attach(move core)
+    let kept: Vec<nostr.transport.WebPendingSub> = []
+    for i in 0..shell.pending_subs.len() {
+        let ps = shell.pending_subs[i].clone()
+        if ps.url == url {
+            if shell.pool.attach_sub_relay(ps.serial, ps.url, ps.filter, ps.label, ps.timeout_ms, now_ms) is .Some(frame) {
+                let _rc = JsHost.send_text(conn_id, frame)
+            }
+        } else {
+            kept.push(ps)
+        }
+    }
+    shell.pending_subs = kept
+    let frames = match shell.queued.remove(conn_id) {
+        .Some(fs) => fs,
+        .None => [],
+    }
+    for frame in frames {
+        let _rc = JsHost.send_text(conn_id, frame)
+    }
+}
+
+/// One relay text frame arrived. AUTH challenges are answered inside
+/// this call; malformed frames degrade to core `Unknown` outs.
+pub fn WebShell.deliver_text(mut shell: WebShell, conn_id: i64, text: str, now_ms: u64) needs { JsHost, nostr.Shim, std.sys.Random } {
+    let conn = match shell.conns.get_cloned(conn_id) {
+        .Some(c) => c,
+        .None => return,
+    }
+    if !conn.open {
+        return
+    }
+    let outs = shell.pool.feed(conn.url, text, now_ms)
+    shell.process_outs(move outs, now_ms)
+}
+
+/// Liveness ack for a host ping (see the contract's ping deviation).
+pub fn WebShell.deliver_pong(mut shell: WebShell, conn_id: i64) {
+    if shell.conns.get_view(conn_id) is .Some(conn) {
+        shell.pool.note_pong(conn.url)
+    }
+}
+
+/// Socket closed or failed. Idempotent: unknown ids are ignored.
+pub fn WebShell.deliver_close(mut shell: WebShell, conn_id: i64, code: u16, reason: str, now_ms: u64) needs { JsHost, nostr.Shim, std.sys.Random } {
+    let conn = match shell.conns.remove(conn_id) {
+        .Some(c) => c,
+        .None => return,
+    }
+    let _removed = shell.by_url.remove(conn.url.clone())
+    let _removed_q = shell.queued.remove(conn_id)
+    let why = if reason.len() > 0u64 { reason.clone() } else { "closed ${code.to_u64()}".clone() }
+    let outs = shell.pool.connection_lost(conn.url, why)
+    shell.process_outs(move outs, now_ms)
+}
+
+/// Time-driven work: relay ping/EOSE deadlines, fetch timeouts.
+pub fn WebShell.pump(mut shell: WebShell, now_ms: u64) needs { JsHost, nostr.Shim, std.sys.Random } {
+    let urls: Vec<str> = []
+    for url in shell.by_url.keys_view() {
+        urls.push(url.clone())
+    }
+    for url in urls {
+        if shell.conn_is_open(url) {
+            if shell.conn_id_for(url) is .Some(conn_id) {
+                let (actions, outs) = shell.pool.pump_relay(url, now_ms)
+                shell.execute_actions(conn_id, actions)
+                shell.process_outs(move outs, now_ms)
+            }
+        }
+    }
+    let due: Vec<i64> = []
+    for fid in shell.fetches.keys_view() {
+        if shell.fetches.get_view(fid) is .Some(f) {
+            if f.deadline_ms > 0u64 && now_ms >= f.deadline_ms {
+                due.push(fid)
+            }
+        }
+    }
+    for fid in due {
+        let fetch = match shell.fetches.get_cloned(fid) {
+            .Some(f) => f,
+            .None => continue,
+        }
+        if fetch.serial >= 0i64 {
+            shell.finish_pool_fetch(fid, 0i64)
+        } else {
+            let _removed = shell.fetches.remove(fid)
+            shell.pending_outs.push(nostr.transport.PoolOut.FetchDone { fetch_id: fid, status: 0i64, body: "timeout", events: [] })
+        }
+    }
+}
+
+/// Start a one-shot relay fetch (subscribe + collect until all-EOSE or
+/// the deadline; `timeout_ms` 0 = the Go default 7s). Completion is a
+/// PoolOut.FetchDone out from poll; events are not streamed.
+pub fn WebShell.fetch_start(mut shell: WebShell, urls: Vec<str>, filter: nostr.Filter, timeout_ms: u64, now_ms: u64) -> i64 needs { JsHost } {
+    let budget = if timeout_ms == 0u64 { 7000u64 } else { timeout_ms }
+    let serial = shell.subscribe(urls, filter, "fetch", 0u64, now_ms)
+    let fid = shell.next_fetch
+    shell.next_fetch += 1i64
+    shell.fetches.insert(fid, nostr.transport.WebFetch { deadline_ms: saturating_add_ms(now_ms, budget), serial, events: [] })
+    fid
+}
+
+/// Start a plain HTTP GET through the host (NIP-05/NIP-11 lookups).
+/// `headers` is `name: value` lines joined by \n. Completion is a
+/// PoolOut.FetchDone out (status = HTTP status, 0 = transport failure).
+pub fn WebShell.fetch_text_start(mut shell: WebShell, url: str, headers: str, now_ms: u64) -> i64 needs { JsHost } {
+    let fid = shell.next_fetch
+    shell.next_fetch += 1i64
+    shell.fetches.insert(fid, nostr.transport.WebFetch { deadline_ms: saturating_add_ms(now_ms, 10000u64), serial: -1i64, events: [] })
+    let _rc = JsHost.fetch(fid, url, headers, "")
+    fid
+}
+
+/// Host fetch completed (status <= 0 = transport failure, body = the
+/// error message). Unknown or already-resolved ids are ignored.
+pub fn WebShell.complete_fetch(mut shell: WebShell, fetch_id: i64, status: i64, body: str) {
+    if shell.fetches.remove(fetch_id) is .Some(_) {
+        shell.pending_outs.push(nostr.transport.PoolOut.FetchDone { fetch_id, status, body: body.clone(), events: [] })
+    }
+}
+
+pub fn WebShell.fail_fetch(mut shell: WebShell, fetch_id: i64, msg: str) {
+    shell.complete_fetch(fetch_id, 0i64, msg)
+}
+
+/// Close one relay now (host close frame + core teardown); the socket's
+/// close event still arrives via deliver_close and is idempotent.
+pub fn WebShell.close_relay(mut shell: WebShell, url: str, now_ms: u64) needs { JsHost, nostr.Shim, std.sys.Random } {
+    let nm = nostr.normalize_url(url)
+    let conn_id = match shell.conn_id_for(nm) {
+        .Some(id) => id,
+        .None => return,
+    }
+    let (actions, outs) = shell.pool.close_relay(nm, 1000u16, "closed")
+    shell.execute_actions(conn_id, actions)
+    shell.process_outs(move outs, now_ms)
+}
+
+/// Drain queued outs as JSON lines (one PoolOut per line) into a fresh
+/// buffer, stopping before the first out that would exceed `cap`
+/// bytes; un-drained outs stay queued. This is the wire encoding the
+/// wasm poll export hands to the JS host (docs/WEB_HOST_CONTRACT.md);
+/// Blood callers use poll() for the typed outs instead.
+pub fn WebShell.poll_json(mut shell: WebShell, cap: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(cap)
+    let drained: u64 = 0u64
+    for i in 0..shell.pending_outs.len() {
+        let line = encode_pool_out(shell.pending_outs[i].clone())
+        if out.len() + line.len() > cap {
+            break
+        }
+        out.push_bytes(line.view_of())
+        drained += 1u64
+    }
+    if drained > 0u64 {
+        let tail: Vec<nostr.transport.PoolOut> = []
+        for i in drained..shell.pending_outs.len() {
+            tail.push(shell.pending_outs[i].clone())
+        }
+        shell.pending_outs = tail
+    }
+    out
+}
+
+priv fn json_str_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    nostr.escape_json_marshal_string(mut out, value)
+}
+
+priv fn encode_pool_out(out: nostr.transport.PoolOut) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"t\":")
+    match out {
+        .Event { pool_serial, relay_url, event } => {
+            b.push_str("\"event\"")
+            match pool_serial {
+                .Some(serial) => {
+                    b.push_str(",\"serial\":")
+                    b.push_i64(serial)
+                },
+                .None => b.push_str(",\"serial\":null"),
+            }
+            json_str_field(mut b, "relay", relay_url)
+            b.push_str(",\"event\":")
+            b.push_str(event.to_json())
+        },
+        .Eose { pool_serial, relay_url, hint, all_eosed } => {
+            b.push_str("\"eose\",\"serial\":")
+            b.push_i64(pool_serial)
+            json_str_field(mut b, "relay", relay_url)
+            b.push_str(",\"all_eosed\":")
+            b.push_str(if all_eosed { "true" } else { "false" })
+            b.push_str(",\"hint\":[")
+            let first = true
+            for h in hint {
+                if first {
+                    first = false
+                } else {
+                    b.push_byte(44u8)
+                }
+                nostr.escape_json_marshal_string(mut b, h)
+            }
+            b.push_str("]")
+        },
+        .Closed { pool_serial, relay_url, reason } => {
+            b.push_str("\"closed\"")
+            match pool_serial {
+                .Some(serial) => {
+                    b.push_str(",\"serial\":")
+                    b.push_i64(serial)
+                },
+                .None => b.push_str(",\"serial\":null"),
+            }
+            json_str_field(mut b, "relay", relay_url)
+            json_str_field(mut b, "reason", reason)
+        },
+        .Notice { relay_url, notice } => {
+            b.push_str("\"notice\"")
+            json_str_field(mut b, "relay", relay_url)
+            json_str_field(mut b, "notice", notice)
+        },
+        .AuthChallenge { relay_url, challenge } => {
+            b.push_str("\"auth_challenge\"")
+            json_str_field(mut b, "relay", relay_url)
+            json_str_field(mut b, "challenge", challenge)
+        },
+        .Ok { relay_url, event_id, ok, reason } => {
+            b.push_str("\"ok\"")
+            json_str_field(mut b, "relay", relay_url)
+            json_str_field(mut b, "event_id", event_id.hex())
+            b.push_str(",\"ok\":")
+            b.push_str(if ok { "true" } else { "false" })
+            json_str_field(mut b, "reason", reason)
+        },
+        .Count { pool_serial, relay_url, count, hyper_log_log } => {
+            b.push_str("\"count\",\"serial\":")
+            b.push_i64(pool_serial)
+            json_str_field(mut b, "relay", relay_url)
+            b.push_str(",\"count\":")
+            b.push_u64(count.to_u64())
+            match hyper_log_log {
+                .Some(hll) => json_str_field(mut b, "hyper_log_log", std.enc.hex_str(hll.view_of())),
+                .None => b.push_str(",\"hyper_log_log\":null"),
+            }
+        },
+        .Unknown { relay_url, text } => {
+            b.push_str("\"unknown\"")
+            json_str_field(mut b, "relay", relay_url)
+            json_str_field(mut b, "text", text)
+        },
+        .FetchDone { fetch_id, status, body, events } => {
+            b.push_str("\"fetch_done\",\"fetch_id\":")
+            b.push_i64(fetch_id)
+            b.push_str(",\"status\":")
+            b.push_i64(status)
+            json_str_field(mut b, "body", body)
+            b.push_str(",\"events\":[")
+            let first = true
+            for evt in events {
+                if first {
+                    first = false
+                } else {
+                    b.push_byte(44u8)
+                }
+                b.push_str(evt.to_json())
+            }
+            b.push_str("]")
+        },
+    }
+    b.push_str("}\n")
+    b.into_vec()
+}
+
+priv fn saturating_add_ms(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}

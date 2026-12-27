@@ -1,5 +1,6 @@
 .blood/
 spike_wasi.wasm
 spike_unknown.wasm
+nostr-web.wasm
 *.o
 *.obj

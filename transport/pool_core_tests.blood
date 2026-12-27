@@ -165,3 +165,31 @@ test "auth cache dedup and expiry" {
         assert pool.auth_cached("wss://x.com", "", 1000u64) is .None
     }
 }
+
+test "attach sub relay registers a late-opening relay" {
+    provide { nostr.Shim, std.sys.Random.Live } {
+        let pool = PoolCore.new()
+        pool.attach(open_core("wss://a.com", 0u64))
+        let f = nostr.Filter.new()
+        let (serial, actions) = pool.subscribe_actions(["wss://a.com"], f, "late", std.u64.MAX, 0u64)
+        assert actions.len() == 1u64
+        // b.com's socket opens after the subscription exists.
+        assert pool.attach_sub_relay(serial, "b.com", f, "late", std.u64.MAX, 0u64) is .None
+        pool.attach(open_core("wss://b.com", 1000u64))
+        let frame = pool.attach_sub_relay(serial, "wss://b.com", f, "late", std.u64.MAX, 1000u64)
+        assert frame is .Some(_)
+        // Duplicate attach and unknown serial are rejected.
+        assert pool.attach_sub_relay(serial, "wss://b.com", f, "late", std.u64.MAX, 1000u64) is .None
+        assert pool.attach_sub_relay(9999i64, "wss://b.com", f, "late", std.u64.MAX, 1000u64) is .None
+        // EOSE now aggregates across both relays.
+        let eose1 = pool.feed("wss://a.com", "[\"EOSE\",\"1:late\"]", 2000u64)
+        assert eose1.len() == 1u64
+        let eose2 = pool.feed("wss://b.com", "[\"EOSE\",\"1:late\"]", 2000u64)
+        assert eose2.len() == 1u64
+        if eose2[0] is .Eose { all_eosed: all, .. } {
+            assert all
+        } else {
+            assert false
+        }
+    }
+}

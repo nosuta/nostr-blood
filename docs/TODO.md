@@ -158,12 +158,27 @@ then transport, then the long tail of NIPs, web last.
       decision: browser WebSockets expose no ping API, so `host_ping` is
       a local liveness ack and the core's 3-strike ping close is inert
       on web (close/error events carry liveness).
-- [ ] JS host implementation (`web/host.js`, single source here) and the
-      delivery-driven web pool shell over PoolCore, per the contract.
-      Single-threaded wasm ⇒ no blocking reads; pool makes progress
-      inside delivery calls.
-- [ ] Re-verify both wasm targets in a real browser harness (worker),
-      mirroring `../nostr/relay_js_test.go` scenarios.
+- [x] JS host implementation (`web/host.js`, single source here) and the
+      delivery-driven web pool shell over PoolCore, per the contract
+      (done 2026-12-28): `transport/web_shell.blood` (shell + JsHost
+      imports + JsRandom layer; queued frames while connecting,
+      attach-on-open subscriptions via PoolCore.attach_sub_relay,
+      AUTH answering, pool/HTTP fetch state machines), `csrc/host_stub.c`
+      native recording stubs, and `transport/web_exports.blood`
+      (`nb_*` exports; state persists across calls in a std.hot box
+      threaded by the host as an opaque u64). Single-threaded wasm ⇒ no
+      blocking reads; pool makes progress inside delivery calls. One
+      known cost: none structurally — the box holds the live shell, no
+      per-call serialization.
+- [x] Re-verify both wasm targets in a real browser harness (done
+      2026-12-28): `scripts/web-browser.mjs` drives headless Chrome
+      (CDP) through `web/browser_smoke.html` — spike_check() == 5 on
+      unknown-unknown and wasip1, then the web module over a real
+      WebSocket to a local relay (EVENT/EOSE, signed AUTH answer,
+      publish OK, pool + HTTP fetch, close), with relay-side frame
+      assertions. The Node fake-relay smoke (`scripts/web-smoke.mjs`,
+      incl. the relay_js close-code/reason tables) runs in check-all
+      everywhere; the browser step runs when Chrome is present.
 - [x] Integration decision with ../blooder: worker entry lives there;
       this repo provides transport + JS host assets. Breaking contract
       changes land in lockstep between the two repos.

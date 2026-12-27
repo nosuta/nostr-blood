@@ -1,0 +1,183 @@
+// Web shell semantics over PoolCore with the native JsHost stubs
+// (csrc/host_stub.c): the log buffer records every host call the shell
+// makes, so tests assert socket/fetch traffic exactly, with no sockets.
+namespace nostr.transport
+
+extern service HostStub {
+    fn reset() -> i32 = "host_stub_reset"
+    fn log(@ptr mut out: [u8]) -> i64 = "host_stub_log"
+    fn set_now(ms: i64) -> i32 = "host_stub_set_now"
+}
+
+priv fn stub_log_str() -> str needs { HostStub } {
+    let buf: Vec<u8> = Vec.with_capacity(65536u64)
+    for _ in 0..65536u64 {
+        buf.push(0u8)
+    }
+    let got = HostStub.log(mut buf.view_of_mut())
+    if got <= 0i64 {
+        return ""
+    }
+    buf.truncate(got.to_u64())
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn log_contains(needle: str) -> bool needs { HostStub } {
+    stub_log_str().contains(needle)
+}
+
+test "web shell connect publish queues until open then ok" {
+    provide { JsHost, JsRandom, nostr.Shim, HostStub } {
+        HostStub.reset()
+        let shell = WebShell.new()
+        assert shell.connect("wss://x.com", 1000u64)
+        assert log_contains("open 1 wss://x.com")
+        let evt = pool_signed_event("hello web")?
+        assert shell.publish(["wss://x.com"], evt, 1000u64) == 1i64
+        assert !log_contains("send 1")
+        shell.deliver_open(1i64, 1100u64)
+        assert log_contains("send 1 [\"EVENT\",")
+        shell.deliver_text(1i64, "[\"OK\",\"${evt.id.hex()}\",true,\"\"]", 1200u64)
+        let outs = shell.poll()
+        assert outs.len() == 1u64
+        if outs[0] is .Ok { ok: ok, .. } {
+            assert ok
+        } else {
+            assert false
+        }
+    }
+}
+
+test "web shell subscribe before open sends req on open" {
+    provide { JsHost, JsRandom, nostr.Shim, HostStub } {
+        HostStub.reset()
+        let shell = WebShell.new()
+        let serial = shell.subscribe(["wss://x.com"], nostr.Filter.new(), "sub", 0u64, 1000u64)
+        assert serial == 1i64
+        assert log_contains("open 1 wss://x.com")
+        assert !log_contains("\"REQ\"")
+        shell.deliver_open(1i64, 1100u64)
+        assert log_contains("send 1 [\"REQ\",\"1:sub\",")
+        let evt = pool_signed_event("web event")?
+        shell.deliver_text(1i64, pool_event_frame("1:sub", evt), 1200u64)
+        shell.deliver_text(1i64, "[\"EOSE\",\"1:sub\"]", 1300u64)
+        let outs = shell.poll()
+        assert outs.len() == 2u64
+        if outs[0] is .Event { pool_serial: ps, .. } {
+            assert ps == .Some(1i64)
+        } else {
+            assert false
+        }
+        if outs[1] is .Eose { all_eosed: all, .. } {
+            assert all
+        } else {
+            assert false
+        }
+    }
+}
+
+test "web shell answers auth challenge" {
+    provide { JsHost, JsRandom, nostr.Shim, HostStub } {
+        HostStub.reset()
+        let shell = WebShell.new()
+        shell.set_auth_key(move nostr.KeyOne)
+        assert shell.connect("wss://x.com", 1000u64)
+        shell.deliver_open(1i64, 1100u64)
+        shell.deliver_text(1i64, "[\"AUTH\",\"chal-1\"]", 1200u64)
+        let log = stub_log_str()
+        let auth_frame: str = ""
+        for line in log.lines() {
+            if line.starts_with("send 1 [\"AUTH\",") {
+                auth_frame = line[7..].clone()
+            }
+        }
+        assert auth_frame.len() > 0u64
+        match nostr.parse_message(auth_frame)? {
+            .AuthEvent(evt) => {
+                assert evt.kind == nostr.KindClientAuthentication
+                assert evt.verify_id_and_signature()
+                assert nostr.nip42.get_relay_url_from_auth_event(evt) == "wss://x.com"
+            },
+            _ => { assert false },
+        }
+        // The challenge itself is still queued for the poll consumer.
+        let outs = shell.poll()
+        assert outs.len() == 1u64
+        if outs[0] is .AuthChallenge { challenge: ch, .. } {
+            assert ch == "chal-1"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "web shell pool fetch collects events and http fetch completes" {
+    provide { JsHost, JsRandom, nostr.Shim, HostStub } {
+        HostStub.reset()
+        let shell = WebShell.new()
+        assert shell.connect("wss://x.com", 1000u64)
+        shell.deliver_open(1i64, 1100u64)
+        let fid = shell.fetch_start(["wss://x.com"], nostr.Filter.new(), 7000u64, 1200u64)
+        assert fid == 1i64
+        assert log_contains("send 1 [\"REQ\",\"1:fetch\",")
+        let evt = pool_signed_event("fetched")?
+        shell.deliver_text(1i64, pool_event_frame("1:fetch", evt), 1300u64)
+        shell.deliver_text(1i64, "[\"EOSE\",\"1:fetch\"]", 1400u64)
+        let outs = shell.poll()
+        assert outs.len() == 1u64
+        if outs[0] is .FetchDone { fetch_id: id, status: st, events: evs, .. } {
+            assert id == 1i64
+            assert st == 1i64
+            assert evs.len() == 1u64
+            assert evs[0].id == evt.id
+        } else {
+            assert false
+        }
+        let fid2 = shell.fetch_text_start("https://example.com/x", "accept: application/json", 1500u64)
+        assert fid2 == 2i64
+        assert log_contains("fetch 2 https://example.com/x | accept: application/json | ")
+        shell.complete_fetch(fid2, 200i64, "{\"ok\":true}")
+        let outs2 = shell.poll()
+        assert outs2.len() == 1u64
+        if outs2[0] is .FetchDone { fetch_id: id, status: st, body: b, .. } {
+            assert id == 2i64
+            assert st == 200i64
+            assert b == "{\"ok\":true}"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "web shell pump fake eose and idempotent close" {
+    provide { JsHost, JsRandom, nostr.Shim, HostStub } {
+        HostStub.reset()
+        let shell = WebShell.new()
+        assert shell.subscribe(["wss://x.com"], nostr.Filter.new(), "sub", 7000u64, 1000u64) == 1i64
+        shell.deliver_open(1i64, 1100u64)
+        shell.pump(7900u64)
+        assert shell.poll().is_empty()
+        shell.pump(8100u64)
+        let outs = shell.poll()
+        assert outs.len() == 1u64
+        if outs[0] is .Eose { all_eosed: all, .. } {
+            assert all
+        } else {
+            assert false
+        }
+        shell.deliver_close(1i64, 1006u16, "", 8200u64)
+        let outs2 = shell.poll()
+        assert outs2.len() == 1u64
+        if outs2[0] is .Closed { reason: r, .. } {
+            assert r == "closed 1006"
+        } else {
+            assert false
+        }
+        // Idempotent: unknown conn ids are no-ops, never traps.
+        shell.deliver_close(1i64, 1006u16, "", 8300u64)
+        shell.deliver_text(99i64, "[\"EOSE\",\"1:sub\"]", 8300u64)
+        shell.deliver_pong(99i64)
+        shell.deliver_open(99i64, 8300u64)
+        assert shell.poll().is_empty()
+    }
+}

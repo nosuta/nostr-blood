@@ -1,6 +1,8 @@
 #!/bin/sh
-# Phase 0 CI-style gate: native check/test, then wasip1 + unknown-unknown
-# wasm builds of nostr.spike_check, each smoked under Node (run.mjs).
+# CI-style gate: native check/test, then wasip1 + unknown-unknown wasm
+# builds of nostr.spike_check smoked under Node (run.mjs), then the web
+# shell wasm build (nostr.transport.nb_init root) smoked against a fake
+# relay under Node (scripts/web-smoke.mjs).
 #
 # Wasm builds need the wasi-sdk env (see AGENTS.md):
 #   source ~/.local/wasi-sdk-env.sh
@@ -24,6 +26,9 @@ if [ ! -f "$HOME/.local/wasi-sdk-env.sh" ]; then
 fi
 # Exports BLOOD_CC (wasi clang) and BLOOD_WASM_LD.
 . "$HOME/.local/wasi-sdk-env.sh"
+# Route wasm-ld through our wrapper (+ --allow-undefined) so the web
+# shell's host_* extern symbols become JS imports (docs/WEB_HOST_CONTRACT.md).
+export BLOOD_WASM_LD="$PWD/wasmwrap/wasm-ld"
 
 echo "== wasm32-wasip1: build + node smoke =="
 BLOOD_CC="$WASI_SDK/bin/clang" \
@@ -34,5 +39,17 @@ echo "== wasm32-unknown-unknown: build (BLOOD_CC=wasmwrap/clang) + node smoke ==
 BLOOD_CC="$PWD/wasmwrap/clang" \
     blood build nostr.spike_check --target wasm32-unknown-unknown --emit cdylib -o spike_unknown.wasm
 node run.mjs spike_unknown.wasm
+
+echo "== web shell wasm (unknown-unknown) + node fake-relay smoke =="
+BLOOD_CC="$PWD/wasmwrap/clang" \
+    blood build nostr.transport.nb_init --target wasm32-unknown-unknown --emit cdylib -o nostr-web.wasm
+node scripts/web-smoke.mjs nostr-web.wasm
+
+echo "== web shell: real-browser smoke (headless Chrome, local relay) =="
+if [ -n "${CHROME:-}" ] || [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
+    node scripts/web-browser.mjs
+else
+    echo "Chrome not found; skipping browser smoke"
+fi
 
 echo "all targets passed"

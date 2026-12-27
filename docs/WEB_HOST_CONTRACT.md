@@ -1,8 +1,9 @@
 # Web host contract (v1, decided 2026-12-28)
 
 The boundary between the Blood wasm module (sans-I/O cores + a
-delivery-driven pool shell) and the browser JS host. The contract is
-decided here; the implementation is Phase 6 work in `docs/TODO.md`.
+delivery-driven pool shell) and the browser JS host. Decided
+2026-12-28; implemented in Phase 6 (`transport/web_shell.blood`,
+`transport/web_exports.blood`, `web/host.js`).
 
 Ownership:
 
@@ -22,7 +23,9 @@ Ownership:
 All exports are synchronous, never trap on malformed input, and make all
 progress (feed, AUTH signing, due actions) before returning — there are
 no timers or threads inside the module. `now_ms` comes from the host
-clock import.
+clock import. On the wire every export is named `nb_<name>` below and
+takes the state handle (see "State handle") as its first argument
+after any sret result pointer.
 
 - `deliver_open(conn_id)` — the WebSocket for `conn_id` is open. The
   shell attaches the `RelayCore`, calls `mark_open`, and flushes any
@@ -79,6 +82,40 @@ reported back through `deliver_close` / `fail_fetch`.
   `Random`/`Clock` service layers. Exact Blood service wiring is a
   shell implementation detail; these import names are the contract.
 
+## State handle
+
+Blood has no mutable globals, so the shell state (`WebShell`) lives in
+a `std.hot` box. `nb_init()` publishes a fresh shell and returns its
+slot as an opaque u64 handle; every other export takes the handle as
+its first argument (0 = initialize) and returns the same handle,
+claiming the shell at entry and restoring it at exit. The JS host
+threads the BigInt handle through all calls and owns it between calls.
+Externally this is invisible (same delivery semantics); internally it
+is how state survives across export calls on a single-threaded module.
+
+## App-level exports (`nb_*`, for standalone JS embedding)
+
+Besides the delivery exports above, the module exports pool operations
+for hosts embedding it without a Blood app linked in (blooder's worker
+entry may instead call the shell's plain Blood functions directly).
+URL lists cross as newline-joined strings; events/filters cross as
+JSON text (the Go-compatible encodings). Value-returning exports
+return a flat `{state: i64, value: i64}` struct via sret; -1 means the
+input failed to parse.
+
+- `nb_set_auth_key(state, sec_hex) -> value 1/0`
+- `nb_connect(state, url) -> value 1/0` (1 = connected/connecting)
+- `nb_publish(state, urls, event_json) -> value = relays accepting`
+- `nb_subscribe(state, urls, filter_json, label, timeout_ms) -> value = pool serial`
+- `nb_unsubscribe(state, serial) -> state`
+- `nb_fetch(state, urls, filter_json, timeout_ms) -> value = fetch_id`
+- `nb_fetch_text(state, url, headers) -> value = fetch_id`
+- `nb_close_relay(state, url) -> state`
+- `nb_poll(state, mut out) -> {state, len}` — drains queued outs as
+  JSON lines (`{"t":...}` per PoolOut variant; see `encode_pool_out`
+  in `transport/web_shell.blood` for the exact shapes), writing at
+  most `out` capacity bytes and keeping the rest queued.
+
 ## Rules
 
 - **ID spaces**: `conn_id` and `fetch_id` are i64, allocated monotonically
@@ -98,14 +135,20 @@ reported back through `deliver_close` / `fail_fetch`.
   `host_*` set above, gated by `scripts/check-all.sh`. The wasip1 target
   remains for the native-style spike checks only.
 
-## Tests (implementation phase)
+## Tests
 
-1. Node fake-host harness (extending the `run.mjs` pattern): fake
-   WebSocket/fetch objects drive `deliver_*`/`pump`/`complete_fetch`
-   through the relay_js_test.go scenario shapes — connect, REQ, AUTH
-   challenge/response, publish/OK, EOSE, close.
-2. Real-browser worker smoke against a local relay, mirroring
-   `../nostr/relay_js_test.go`.
+1. Node fake-host smoke (`scripts/web-smoke.mjs`, wired into
+   `scripts/check-all.sh`): a scripted fake relay WebSocket drives
+   connect/REQ-before-open, EVENT/EOSE, AUTH answer, publish/OK, pool
+   fetch, HTTP fetch, fake-EOSE pump, and close; the browser
+   close-code/reason tables mirror `../nostr/relay_js_test.go`
+   exactly.
+2. Real-browser smoke (`scripts/web-browser.mjs` +
+   `web/browser_smoke.html`, also in check-all when Chrome is
+   present): headless Chrome loads both spike targets
+   (`spike_check() == 5` on unknown-unknown and wasip1) and the web
+   module against a local relay over a real socket, including a
+   signed AUTH answer and real `crypto.getRandomValues` entropy.
 
 Any breaking change to the names or semantics above bumps this contract
 version and lands in lockstep with ../blooder's web entry.

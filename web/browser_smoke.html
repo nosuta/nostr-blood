@@ -1,0 +1,126 @@
+<!doctype html>
+<title>nostr-blood web smoke</title>
+<pre id="result">RUNNING</pre>
+<script type="module">
+import { createHost } from './host.js';
+
+const lines = [];
+const acc = [];
+let failures = 0;
+function render(done) {
+  const marker = done ? (failures === 0 ? 'WEB_BROWSER_PASS' : 'WEB_BROWSER_FAIL') : 'RUNNING';
+  document.getElementById('result').textContent = lines.join('\n') + '\n' + marker;
+}
+function check(cond, msg) {
+  lines.push(`${cond ? 'PASS' : 'FAIL'}: ${msg}`);
+  if (!cond) failures += 1;
+  render(false);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Go-signed event (interop vector 1) served by the local relay script.
+const EVENT_OBJ = {
+  kind: 1,
+  id: 'e470e7175dfef79f038a20553172961cfc7774f6c85f475715bad311cd272f5a',
+  pubkey: '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',
+  created_at: 1700000000,
+  tags: [['t', 'x']],
+  content: 'hello interop',
+  sig: '25ba1901e04a691d1d6ec7a64254be1503616fda9008d5f288ffc106a8c1577196a9de8b272893d88b0d687e195c5a90fca0e0693991e50fb0321048d57b6f8b',
+};
+
+async function instantiateSpike(path, imports) {
+  const bytes = await (await fetch(path)).arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, imports);
+  const ex = instance.exports;
+  if (ex._initialize) ex._initialize();
+  else if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
+  return ex.spike_check();
+}
+
+async function waitFor(pred, label) {
+  for (let i = 0; i < 100; i++) {
+    acc.push(...host.poll());
+    if (acc.some(pred)) return true;
+    await sleep(100);
+  }
+  acc.push(...host.poll());
+  const ok = acc.some(pred);
+  if (!ok) check(false, `timeout waiting for ${label}`);
+  return ok;
+}
+
+// Both spike cdylibs carry the JsHost env imports (all package
+// @exports are rooted in the build); spike_check never calls them, so
+// inert stubs suffice alongside proc_exit.
+const spikeImports = {
+  env: {
+    host_open: () => 0,
+    host_send_text: () => 0,
+    host_ping: () => 0,
+    host_close: () => 0,
+    host_fetch: () => 0,
+    host_random: () => 0n,
+    host_now_ms: () => 0n,
+  },
+  wasi_snapshot_preview1: {
+    proc_exit: (code) => {
+      throw new Error(`proc_exit(${code})`);
+    },
+  },
+};
+
+let host;
+try {
+  check((await instantiateSpike('/spike_unknown.wasm', spikeImports)) === 5, 'spike_check unknown-unknown === 5');
+  check(
+    (await instantiateSpike('/spike_wasi.wasm', spikeImports)) === 5,
+    'spike_check wasip1 === 5',
+  );
+
+  const relayUrl = new URLSearchParams(location.search).get('relay');
+  const wasm = await (await fetch('/nostr-web.wasm')).arrayBuffer();
+  host = await createHost(wasm, {});
+  host.init();
+  check(host.setAuthKey('0000000000000000000000000000000000000000000000000000000000000001') === true, 'setAuthKey accepts secret key 1');
+  check(host.connect(relayUrl) === true, 'connect initiates to local relay');
+  const serial = host.subscribe([relayUrl], {}, 'sub', 0);
+  check(serial === 1, `subscribe returns serial 1 (got ${serial})`);
+
+  if (await waitFor((o) => o.t === 'event' && o.event?.id === EVENT_OBJ.id, 'EVENT out')) {
+    check(true, 'EVENT out with verified event over real socket');
+  }
+  if (await waitFor((o) => o.t === 'eose' && o.all_eosed === true, 'EOSE out')) {
+    check(true, 'EOSE out, all_eosed');
+  }
+  if (await waitFor((o) => o.t === 'auth_challenge', 'auth_challenge out')) {
+    check(true, 'auth_challenge out queued (relay asserts AUTH frame)');
+  }
+
+  const published = host.publish([relayUrl], JSON.stringify(EVENT_OBJ));
+  check(published === 1, `publish accepted by 1 relay (got ${published})`);
+  if (await waitFor((o) => o.t === 'ok' && o.event_id === EVENT_OBJ.id, 'ok out')) {
+    check(true, 'ok out for published event');
+  }
+
+  const fid = host.fetch([relayUrl], {}, 7000);
+  if (await waitFor((o) => o.t === 'fetch_done' && o.fetch_id === fid, 'pool fetch done')) {
+    const fd = acc.find((o) => o.t === 'fetch_done' && o.fetch_id === fid);
+    check(fd.status === 1 && fd.events?.length === 1, 'pool fetch FetchDone with collected event');
+  }
+
+  const fid2 = host.fetchText(`${location.origin}/nostr.json`, 'accept: application/json');
+  if (await waitFor((o) => o.t === 'fetch_done' && o.fetch_id === fid2, 'http fetch done')) {
+    const fd2 = acc.find((o) => o.t === 'fetch_done' && o.fetch_id === fid2);
+    check(fd2.status === 200 && fd2.body === '{"ok":true}', 'http fetch FetchDone with body');
+  }
+
+  host.closeRelay(relayUrl);
+  if (await waitFor((o) => o.t === 'closed', 'closed out')) {
+    check(true, 'closed out queued');
+  }
+} catch (err) {
+  check(false, `exception: ${err?.stack ?? err}`);
+}
+render(true);
+</script>

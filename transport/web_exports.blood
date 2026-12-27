@@ -1,0 +1,241 @@
+// Wasm export surface over WebShell (transport/web_shell.blood), per
+// docs/WEB_HOST_CONTRACT.md. The JS host threads one opaque state
+// handle (a std.hot box slot, u64) through every call: each export
+// claims the shell, operates, restores it, and returns the same handle
+// (0 = uninitialized, claims create-and-publish on first use). Blood
+// has no mutable globals, so the hot box is the sanctioned
+// host-owned-state pattern. Single-threaded wasm: claim/restore within
+// one call can never contend.
+//
+// Exports never fail: parse/sign errors fold into value/status fields
+// (or dropped deliveries, matching the core's Unknown-out behavior).
+namespace nostr.transport
+
+/// Flat result for value-returning exports (state handle + i64 value:
+/// ok flag, accepted count, pool serial, or fetch id; -1 = rejected).
+@repr(C)
+@derive(Copy)
+pub struct NbResult {
+    pub state: u64,
+    pub value: i64,
+}
+
+/// Flat result for nb_poll (state handle + bytes written).
+@repr(C)
+@derive(Copy)
+pub struct NbPoll {
+    pub state: u64,
+    pub len: u64,
+}
+
+priv fn nb_key() -> std.hot.BoxKey<WebShell> {
+    std.hot.box_key<WebShell>()
+}
+
+/// Claim the shell for `raw` (0 initializes a fresh one), returning the
+/// handle to hand back plus the lease and the state. The caller must
+/// box_restore exactly once before returning, on every path.
+priv fn nb_claim(raw: u64) -> (u64, std.hot.BoxLease<WebShell>, WebShell) {
+    let handle = if raw == 0u64 {
+        match std.hot.try_box_new_shared_with_key(WebShell.new(), nb_key()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; 0u64 },
+        }
+    } else {
+        raw
+    }
+    match std.hot.try_box_ticket<WebShell>(handle, nb_key()) {
+        .Claimed(ticket) => {
+            let (lease, shell) = std.hot.box_open(move ticket)
+            (handle, move lease, move shell)
+        },
+        .Invalid => { assert false },
+        .Busy => { assert false },
+    }
+}
+
+priv fn nb_text(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn nb_urls(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.len() > 0u64 {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// Create a fresh shell and return its state handle.
+@export("nb_init")
+pub fn nb_init() -> u64 {
+    match std.hot.try_box_new_shared_with_key(WebShell.new(), nb_key()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; 0u64 },
+    }
+}
+
+@export("nb_set_auth_key")
+pub fn nb_set_auth_key(raw: u64, key_hex: [u8]) -> NbResult needs { nostr.Shim } {
+    let (state, lease, shell) = nb_claim(raw)
+    let ok: bool = try {
+        let key = nostr.SecretKey.from_hex(nb_text(key_hex))?
+        shell.set_auth_key(move key)
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    std.hot.box_restore(move lease, move shell)
+    NbResult { state, value: if ok { 1i64 } else { 0i64 } }
+}
+
+@export("nb_connect")
+pub fn nb_connect(raw: u64, url: [u8]) -> NbResult needs { JsHost } {
+    let (state, lease, shell) = nb_claim(raw)
+    let ok = shell.connect(nb_text(url), JsHost.now_ms())
+    std.hot.box_restore(move lease, move shell)
+    NbResult { state, value: if ok { 1i64 } else { 0i64 } }
+}
+
+@export("nb_publish")
+pub fn nb_publish(raw: u64, urls: [u8], event_json: [u8]) -> NbResult needs { JsHost } {
+    let (state, lease, shell) = nb_claim(raw)
+    let value: i64 = try {
+        let evt = nostr.Event.from_json(nb_text(event_json))?
+        shell.publish(nb_urls(nb_text(urls)), evt, JsHost.now_ms())
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => -1i64,
+    }
+    std.hot.box_restore(move lease, move shell)
+    NbResult { state, value }
+}
+
+@export("nb_subscribe")
+pub fn nb_subscribe(raw: u64, urls: [u8], filter_json: [u8], label: [u8], timeout_ms: u64) -> NbResult needs { JsHost } {
+    let (state, lease, shell) = nb_claim(raw)
+    let value: i64 = try {
+        let filter = nostr.Filter.from_json(nb_text(filter_json))?
+        shell.subscribe(nb_urls(nb_text(urls)), filter, nb_text(label), timeout_ms, JsHost.now_ms())
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => -1i64,
+    }
+    std.hot.box_restore(move lease, move shell)
+    NbResult { state, value }
+}
+
+@export("nb_unsubscribe")
+pub fn nb_unsubscribe(raw: u64, serial: i64) -> u64 needs { JsHost } {
+    let (state, lease, shell) = nb_claim(raw)
+    shell.unsubscribe(serial)
+    std.hot.box_restore(move lease, move shell)
+    state
+}
+
+@export("nb_fetch")
+pub fn nb_fetch(raw: u64, urls: [u8], filter_json: [u8], timeout_ms: u64) -> NbResult needs { JsHost } {
+    let (state, lease, shell) = nb_claim(raw)
+    let value: i64 = try {
+        let filter = nostr.Filter.from_json(nb_text(filter_json))?
+        shell.fetch_start(nb_urls(nb_text(urls)), filter, timeout_ms, JsHost.now_ms())
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => -1i64,
+    }
+    std.hot.box_restore(move lease, move shell)
+    NbResult { state, value }
+}
+
+@export("nb_fetch_text")
+pub fn nb_fetch_text(raw: u64, url: [u8], headers: [u8]) -> NbResult needs { JsHost } {
+    let (state, lease, shell) = nb_claim(raw)
+    let value = shell.fetch_text_start(nb_text(url), nb_text(headers), JsHost.now_ms())
+    std.hot.box_restore(move lease, move shell)
+    NbResult { state, value }
+}
+
+@export("nb_close_relay")
+pub fn nb_close_relay(raw: u64, url: [u8]) -> u64 needs { JsHost, nostr.Shim } {
+    let (state, lease, shell) = nb_claim(raw)
+    provide { JsRandom } {
+        shell.close_relay(nb_text(url), JsHost.now_ms())
+    }
+    std.hot.box_restore(move lease, move shell)
+    state
+}
+
+/// Drain queued outs as JSON lines into the host buffer; never writes
+/// more than the buffer capacity. Returns bytes written.
+@export("nb_poll")
+pub fn nb_poll(raw: u64, mut out: [u8]) -> NbPoll {
+    let (state, lease, shell) = nb_claim(raw)
+    let encoded = shell.poll_json(out.len())
+    let n = encoded.len()
+    for i in 0..n {
+        out[i] = encoded[i]
+    }
+    std.hot.box_restore(move lease, move shell)
+    NbPoll { state, len: n }
+}
+
+@export("nb_deliver_open")
+pub fn nb_deliver_open(raw: u64, conn_id: i64) -> u64 needs { JsHost } {
+    let (state, lease, shell) = nb_claim(raw)
+    shell.deliver_open(conn_id, JsHost.now_ms())
+    std.hot.box_restore(move lease, move shell)
+    state
+}
+
+@export("nb_deliver_text")
+pub fn nb_deliver_text(raw: u64, conn_id: i64, text: [u8]) -> u64 needs { JsHost, nostr.Shim } {
+    let (state, lease, shell) = nb_claim(raw)
+    provide { JsRandom } {
+        shell.deliver_text(conn_id, nb_text(text), JsHost.now_ms())
+    }
+    std.hot.box_restore(move lease, move shell)
+    state
+}
+
+@export("nb_deliver_pong")
+pub fn nb_deliver_pong(raw: u64, conn_id: i64) -> u64 {
+    let (state, lease, shell) = nb_claim(raw)
+    shell.deliver_pong(conn_id)
+    std.hot.box_restore(move lease, move shell)
+    state
+}
+
+@export("nb_deliver_close")
+pub fn nb_deliver_close(raw: u64, conn_id: i64, code: u32, reason: [u8]) -> u64 needs { JsHost, nostr.Shim } {
+    let (state, lease, shell) = nb_claim(raw)
+    provide { JsRandom } {
+        shell.deliver_close(conn_id, code.to_u16(), nb_text(reason), JsHost.now_ms())
+    }
+    std.hot.box_restore(move lease, move shell)
+    state
+}
+
+@export("nb_pump")
+pub fn nb_pump(raw: u64, now_ms: u64) -> u64 needs { JsHost, nostr.Shim } {
+    let (state, lease, shell) = nb_claim(raw)
+    provide { JsRandom } {
+        shell.pump(now_ms)
+    }
+    std.hot.box_restore(move lease, move shell)
+    state
+}
+
+@export("nb_complete_fetch")
+pub fn nb_complete_fetch(raw: u64, fetch_id: i64, status: i64, body: [u8]) -> u64 {
+    let (state, lease, shell) = nb_claim(raw)
+    shell.complete_fetch(fetch_id, status, nb_text(body))
+    std.hot.box_restore(move lease, move shell)
+    state
+}
+
+@export("nb_fail_fetch")
+pub fn nb_fail_fetch(raw: u64, fetch_id: i64, msg: [u8]) -> u64 {
+    let (state, lease, shell) = nb_claim(raw)
+    shell.fail_fetch(fetch_id, nb_text(msg))
+    std.hot.box_restore(move lease, move shell)
+    state
+}

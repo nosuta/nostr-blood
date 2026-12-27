@@ -1,0 +1,7 @@
+#!/bin/sh
+# BLOOD_WASM_LD wrapper: real wasm-ld plus --allow-undefined, so the
+# JsHost extern symbols (host_*) stay undefined and become imports the
+# JS host satisfies (docs/WEB_HOST_CONTRACT.md). The flag must not live
+# in package.blood ld_flags: common Link flags reach native links too,
+# where clang rejects --allow-undefined.
+exec "${WASI_SDK:-$HOME/.local/wasi-sdk-35.0-arm64-macos}/bin/wasm-ld" --allow-undefined "$@"

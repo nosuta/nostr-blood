@@ -104,6 +104,11 @@ export BLOOD_CC="$PWD/wasmwrap/clang"   # only for wasm32-unknown-unknown + C so
 blood build nostr.spike_check --target wasm32-wasip1 --emit cdylib -o spike_wasi.wasm
 blood build nostr.spike_check --target wasm32-unknown-unknown --emit cdylib -o spike_unknown.wasm
 node run.mjs spike_unknown.wasm   # smoke harness: expects spike_check() == 5
+# Web shell (unknown-unknown; needs the wasm-ld wrapper for --allow-undefined):
+export BLOOD_WASM_LD="$PWD/wasmwrap/wasm-ld"
+blood build nostr.transport.nb_init --target wasm32-unknown-unknown --emit cdylib -o nostr-web.wasm
+node scripts/web-smoke.mjs nostr-web.wasm        # fake-relay smoke
+node scripts/web-browser.mjs                    # real Chrome + local relay (needs Chrome)
 ```
 
 - For `wasm32-unknown-unknown`, `wasmwrap/clang` substitutes the wasip1
@@ -121,7 +126,7 @@ node run.mjs spike_unknown.wasm   # smoke harness: expects spike_check() == 5
 | `*.blood` (root package `nostr`) | core types: event, filter, tags, pointers, envelopes, keys |
 | `nipXX/` | per-NIP packages (nip19 bech32, nip44, nip46, …) |
 | `transport/` | relay/subscription/pool sans-I/O state machines |
-| `web/` | JS host assets for the browser worker (later phase) |
+| `web/` | JS host (`host.js`) + browser smoke page — see `docs/WEB_HOST_CONTRACT.md` |
 | `wasmwrap/` | `BLOOD_CC` wrapper for wasm C compilation |
 | `docs/TODO.md` | phased plan and open decisions |
 
