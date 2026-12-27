@@ -1,0 +1,117 @@
+# nostr-blood TODO
+
+Blood replacement for `../nostr` (client-only Go fork of go-nostr,
+~16.4k non-test lines). Behavioral reference: the Go repo's tests and
+`testdata/` vectors. Order matters: crypto core first (spike-verified),
+then transport, then the long tail of NIPs, web last.
+
+## Phase 0 — Scaffolding
+
+- [ ] Copy the verified spike into this repo: `csrc/shim.c` + vendored
+      `libsecp256k1` (schnorrsig+extrakeys), `wasmwrap/clang` (BLOOD_CC
+      wrapper substituting the wasip1 triple for `wasm32-unknown-unknown`
+      C compilation), `run.mjs` Node smoke harness.
+      Spike origin: `/private/var/folders/1_/zbft94115878k3br4tk_6wf80000gn/T/opencode/blood-secp`
+      (copy before that temp dir is reclaimed).
+- [ ] `package.blood` with pinned `toolchain:`; decide layout: single
+      `nostr` package with `nipXX/` namespaces vs workspace members per NIP.
+- [ ] wasi env documented (`source ~/.local/wasi-sdk-env.sh`); CI-style
+      script that builds all three targets (native, wasip1, unknown) and
+      runs the Node smoke test.
+
+## Phase 1 — Core types (pure Blood)
+
+- [ ] `Event`, `Filter`, `Tags`, `Pointers`, envelopes, kinds.
+- [ ] Hand-written `Serialize()` — byte-exact vs Go (field order, escaping);
+      event ID hashing on top of it.
+- [ ] Port vectors: `../nostr/event_test.go`, `filter_test.go`,
+      `envelopes_test.go`, `normalize_test.go`, kinds/timestamp tests.
+      Gate: identical IDs/signatures on every vector.
+
+## Phase 2 — Keys and crypto core
+
+- [ ] `SecretKey`/`PubKey` (hex, bech32 via nip19), BIP340 sign/verify and
+      x-only pubkey through the C shim — spike already proves
+      sk=1 → generator Gx, sign→verify, tamper rejection. Port Go
+      `keys.go`/`signature.go` semantics (incl. the libsecp256k1 backend
+      behavior, which becomes the only backend).
+- [ ] Secret wiping on all key material paths; aux randomness from the
+      `Random` service.
+- [ ] nip19 (bech32 encode/decode: npub/nsec/note/nprofile/nrelay/nevent),
+      nip13 (PoW), timestamp/kind helpers.
+
+## Phase 3 — ECDH and encrypted NIPs
+
+- [ ] **ECDH shim**: shared secret = affine X coordinate (32B BE) of
+      `sk * pubpoint` (per Go `nip44.computeSharedSecret` / nip04).
+      Options: (a) add matching-version upstream `modules/ecdh` (master is
+      incompatible with the vendored core — version must match),
+      (b) custom shim using internal `ecmult_const` + raw-X hash,
+      (c) pure-Blood point multiplication. Gate: byte-identical shared
+      secrets vs Go vectors for nip04 and nip44.
+- [ ] nip44 v2 (HKDF-SHA256 extract/expand + ChaCha20 + HMAC-SHA256,
+      padding rules) — vectors from `../nostr/nip44`.
+- [ ] nip04 (AES-256-CBC — verify Blood std has CBC or implement via
+      `std.crypto` AES block primitive), nip17 + nip59 giftwrap seal/open.
+- [ ] nip49 (scrypt-based key encryption — confirm Blood std scrypt
+      availability; argon2 exists, scrypt TBD) and nip06 (BIP39 wordlist
+      embedding — resolve Blood asset embedding; BIP32 derivation).
+
+## Phase 4 — Relay transport (native)
+
+- [ ] Relay connection state machine over `http.WsConn` (wss via
+      `pkg/tls/io`):REQ/EVENT/EOSE/CLOSED/NOTICE/AUTH flows, subscription
+      lifecycle, ping/pong, close codes. Sans-I/O core, socket shell.
+      (Blood `WsClient` is already a sans-I/O machine — reuse its shell
+      conventions; note its IPv4-only dialing.)
+- [ ] Pool: multi-relay fan-out, AUTH dedup, cooldowns, filter merging,
+      batched fetch — port from `../nostr/pool*.go` semantics and tests.
+      Structured tasks replace goroutines; cancellation via task scopes.
+- [ ] Local-relay integration test (opt-in, not in default suite).
+
+## Phase 5 — Remaining NIPs (port in this order)
+
+- [ ] nip05 (DNS fetch), nip11 (relay info), nip42 (challenge/response
+      helpers), nip65 (outbox routing), nip10/14/22/23/27/31/40/52/53/54/
+      57/70/73/92/94 (small pure helpers + `md` package where Go used
+      gomarkdown/bluemonday — sanitization behavior needs review).
+- [ ] nip29 (group metadata), nip34 (git events; gitdiff dependency is
+      thin here), nip45 (count), nip52/53/54 (calendar/classified/wiki).
+- [ ] nip46: bunker client + static-key signer + NIP-46 RPC liveness
+      (port `../nostr/nip46` tests; vectors include tag-length guards).
+- [ ] nip77 negentropy (varint encode/decode guards, Abort semantics).
+- [ ] nip61 (nuts user wallets) and nip60 (Cashu wallet via gonuts):
+      **defer or split** — needs blind-signature point ops beyond the
+      current shim; decide when Phase 3 ECDH lands.
+- [ ] nipb0 blossom: I/O-free BUD-02/11 types/helpers only (HTTP client
+      stays frontend-side, as in the Go fork).
+
+## Phase 6 — Web (JS host)
+
+- [ ] JS host (`web/`): owns browser `WebSocket`s, `fetch`, entropy
+      (`crypto.getRandomValues`), and a clock; Blood side is
+      delivery/pump-driven (`deliver(conn_id, bytes)`, `pump(now_ms)`,
+      `complete_fetch(id, bytes)` exports; `send_text`/`open`/`fetch`
+      imports). Single-threaded wasm ⇒ no blocking reads; pool must make
+      progress inside delivery calls.
+- [ ] Re-verify both wasm targets in a real browser harness (worker),
+      mirroring `../nostr/relay_js_test.go` scenarios.
+- [ ] Integration decision with ../blooder (worker entry lives there;
+      this repo provides transport + JS host assets).
+
+## Phase 7 — Interop & parity
+
+- [ ] Cross-check: events signed here verify in Go `../nostr`; Go-signed
+      events verify and ingest here (shared `testdata/`).
+- [ ] Review upstream go-nostr commits since `../nostr/UPSTREAM_BASE`
+      for client-side changes worth porting (manual cherry-pick process
+      from `../nostr/FORK_MAINTENANCE.md` no longer applies — this repo
+      tracks behavior, not code).
+- [ ] Live-relay smoke (opt-in): connect, REQ, AUTH, publish, EOSE.
+
+## Open questions
+
+- Layout: one package with namespaces vs workspace of per-NIP packages?
+- ECDH route (a)/(b)/(c) above — decide in Phase 3.
+- nip60 scope: full Cashu port, subset, or drop from nostr-blood?
+- Does the pool need the Go fork's EOSE-hint (NIP-67) paths on day one?
