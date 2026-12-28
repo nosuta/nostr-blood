@@ -101,7 +101,7 @@ test "pubkey point validation" {
 }
 
 test "key signer signs events" {
-    provide { Shim, std.sys.Random.Live } {
+    provide { Shim, std.sys.Host, http.DnsLookup } {
         let sk = SecretKey.generate()?
         let pk = sk.public_key()
         let signer = KeySigner.new(move sk)
@@ -112,5 +112,73 @@ test "key signer signs events" {
         assert evt.pubkey == pk
         assert evt.verify_id_and_signature()
         signer.wipe()
+    }
+}
+
+priv fn rk_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5000u64,
+        client: http.WsClientConfig { max_frame_bytes: 33554432u64, max_message_bytes: 33554432u64, ..http.WsClientConfig {} },
+    }
+}
+
+priv fn rk_client_key() -> SecretKey needs { Shim } {
+    SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000002")
+}
+
+test "remote signer reports account key and fails against dead relays" {
+    provide { Shim, std.sys.Host, http.DnsLookup } {
+        let account_pub = KeyOne.public_key()
+        let signer = KeySigner.remote_bunker(rk_client_key(), account_pub, account_pub, ["ws://127.0.0.1:1".clone()], rk_config(), 300u64)
+        assert signer.public_key() == account_pub
+        let evt = Event.new()
+        evt.kind = KindTextNote
+        evt.pubkey = account_pub
+        evt.content = "remote sign".clone()
+        evt.created_at = Timestamp { secs: 1700000000i64 }
+        let sign_failed: bool = try { signer.sign_event(mut evt)?; false } catch {
+            _ => true
+        }
+        assert sign_failed
+        let enc_failed: bool = try { signer.encrypt("secret".clone(), account_pub)?; false } catch {
+            _ => true
+        }
+        assert enc_failed
+        let dec_failed: bool = try { signer.decrypt("AAAA".clone(), account_pub)?; false } catch {
+            _ => true
+        }
+        assert dec_failed
+    }
+}
+
+// Opt-in live round trip against an external NIP-46 daemon
+// (e.g. `nak bunker`) serving KeyOne on BLOOD_LIVE_RELAY with
+// the test client key authorized.
+test "remote signer live round trip" {
+    provide { Shim, std.sys.Host, http.DnsLookup } {
+        let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
+        if relay.len() == 0u64 {
+            return
+        }
+        let account_pub = KeyOne.public_key()
+        let client_sk = rk_client_key()
+        let client_pub = client_sk.public_key()
+        let signer = KeySigner.remote_bunker(client_sk.clone(), account_pub, account_pub, [relay.clone()], rk_config(), 20000u64)
+        assert signer.public_key() == account_pub
+        let evt = Event.new()
+        evt.kind = KindTextNote
+        evt.pubkey = account_pub
+        evt.content = "remote signer live".clone()
+        evt.created_at = Timestamp.now()
+        signer.sign_event(mut evt)?
+        assert evt.pubkey == account_pub
+        assert evt.verify_id_and_signature()
+        let local = KeySigner.new(client_sk.clone())
+        let cipher = signer.encrypt("for client".clone(), client_pub)?
+        assert local.decrypt(cipher, account_pub)? == "for client"
+        let local_ct = local.encrypt("for signer".clone(), account_pub)?
+        assert signer.decrypt(local_ct, client_pub)? == "for signer"
     }
 }

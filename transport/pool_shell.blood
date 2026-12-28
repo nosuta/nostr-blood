@@ -266,8 +266,19 @@ pub fn Pool.pump_url(mut pool: Pool, url: str, timeout_ms: u64) -> Vec<nostr.tra
         .Some(c) => c,
         .None => return [],
     }
-    let ev_opt = try { conn.next_event(deadline_ns(timeout_ms))? } catch {
-        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => .Some(http.WsEvent.Closed(http.WsClosed.Abnormal)),
+    let read_deadline = deadline_ns(timeout_ms)
+    let ev_opt = try { conn.next_event(read_deadline)? } catch {
+        http.WsConnError.Protocol(_) => .Some(http.WsEvent.Closed(http.WsClosed.Abnormal)),
+        // next_event surfaces an idle deadline expiry as a
+        // Transport error; only a failure BEFORE the deadline
+        // means the connection actually died. A peer close
+        // racing the deadline is misread as a timeout here
+        // and caught as Closed on the next pump.
+        http.WsConnError.Transport(_) => if std.sys.Clock.now() >= read_deadline {
+            .None
+        } else {
+            .Some(http.WsEvent.Closed(http.WsClosed.Abnormal))
+        },
     }
     let result: Vec<nostr.transport.PoolOut> = []
     match ev_opt {

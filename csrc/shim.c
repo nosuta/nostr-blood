@@ -26,11 +26,31 @@ int fprintf(void* stream, const char* format, ...) {
 void abort(void) { __builtin_trap(); }
 #endif
 
+#if defined(__wasm32__)
+/* Wasm tasks run cooperatively on one thread: plain lazy init. */
 static secp256k1_context* ctx(void) {
     static secp256k1_context* c = NULL;
     if (!c) c = secp256k1_context_create(SECP256K1_CONTEXT_SIGN | SECP256K1_CONTEXT_VERIFY);
     return c;
 }
+#else
+#include <pthread.h>
+/* The context is read-only after creation and every shim entry
+   point keeps its working state on the caller's stack, so the
+   exported operations are safe to call concurrently once the
+   context exists. pthread_once makes the lazy creation itself
+   race-free; without it two threads could create (and leak) two
+   contexts and race the pointer store. */
+static secp256k1_context* g_ctx = NULL;
+static void init_ctx(void) {
+    g_ctx = secp256k1_context_create(SECP256K1_CONTEXT_SIGN | SECP256K1_CONTEXT_VERIFY);
+}
+static secp256k1_context* ctx(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    (void)pthread_once(&once, init_ctx);
+    return g_ctx;
+}
+#endif
 
 /* 1 iff pk32 is a valid x-only pubkey: x < p and x^3+7 has a square root. */
 int shim_pubkey_parse(const unsigned char* pk32, size_t pk_len) {

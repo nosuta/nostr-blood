@@ -2,7 +2,7 @@
 namespace nostr.nip17
 
 test "prepare message round trip" {
-    provide { nostr.Shim, std.sys.Random.Live, std.sys.Clock.Live } {
+    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
         let alice_sk = nostr.SecretKey.generate()?
         let bob_sk = nostr.SecretKey.generate()?
         let bob_pk = bob_sk.public_key()

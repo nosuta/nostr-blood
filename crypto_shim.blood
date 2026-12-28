@@ -1,9 +1,11 @@
-// extern service over the vendored libsecp256k1 C shim (csrc/shim.c).
+// shareable extern service over the vendored libsecp256k1 C shim
+// (csrc/shim.c): the only shared state is the read-only
+// secp256k1 context, created once via pthread_once.
 // Signatures must stay in lockstep with the C symbols; see spike_check.blood
 // for the Phase 0 smoke checks over this service.
 namespace nostr
 
-extern service Shim {
+shareable extern service Shim {
     fn pubkey(sk: [u8], @ptr mut out: [u8]) -> i32 = "shim_pubkey"
     fn pubkey_parse(pk: [u8]) -> i32 = "shim_pubkey_parse"
     fn pubkey_compressed(sk: [u8], @ptr mut out: [u8]) -> i32 = "shim_pubkey_compressed"

@@ -176,26 +176,119 @@ pub fn schnorr_verify(msg32: [u8; 32], sig: Sig, pk: PubKey) -> bool needs { Shi
     Shim.verify(sig.bytes, msg32, pk.bytes) == 1i32
 }
 
-/// An in-memory signer holding a secret key (Go `keyer.KeySigner`, signing
-/// half). Construct with `move` to transfer ownership of the key.
-pub struct KeySigner {
-    priv secret: SecretKey
+/// A NIP-46 remote signer connection's parameters (Go
+/// `nip46Keyer` + its transport): the account secret never
+/// enters the process; every signature and NIP-44 operation
+/// is an RPC to the signer over the client's throwaway key.
+pub struct RemoteSigner {
+    pub client_key: SecretKey,
+    pub target: PubKey,
+    pub account_pub: PubKey,
+    pub relays: Vec<str>,
+    pub config: http.WsDialConfig,
+    pub timeout_ms: u64,
+}
+
+/// A signer (Go `keyer.KeySigner`): either a local secret
+/// held in memory, or a NIP-46 remote signer reached over
+/// relays. Remote operations open a short-lived pool per
+/// call (Blood pools are linear values, unlike Go's shared
+/// pool reference), subscribe before publishing, and close
+/// it before returning.
+pub enum KeySigner {
+    Local(SecretKey),
+    Remote(RemoteSigner),
 }
 
 pub fn KeySigner.new(move secret: SecretKey) -> KeySigner {
-    KeySigner { secret }
+    .Local(secret)
+}
+
+/// A remote-signer-backed signer (Go `nip46Keyer`): signs
+/// and NIP-44s through the bunker at `target` on `relays`,
+/// reporting `account_pub` as its public key.
+pub fn KeySigner.remote_bunker(move client_key: SecretKey, target: PubKey, account_pub: PubKey, relays: Vec<str>, config: http.WsDialConfig, timeout_ms: u64) -> KeySigner {
+    .Remote(RemoteSigner {
+        client_key: client_key,
+        target: target,
+        account_pub: account_pub,
+        relays: relays.clone(),
+        config: config,
+        timeout_ms: timeout_ms,
+    })
 }
 
 pub fn KeySigner.public_key(ks: KeySigner) -> PubKey needs { Shim } {
-    ks.secret.public_key()
+    match ks.clone() {
+        .Local(secret) => secret.public_key(),
+        .Remote(r) => r.account_pub,
+    }
 }
 
-pub fn KeySigner.sign_event(ks: KeySigner, mut evt: Event) -> () needs { Shim, std.sys.Random } fails { std.os.Errno, std.Malformed } {
-    evt.sign(ks.secret)?
+priv fn remote_bunker_client(r: RemoteSigner) -> Option<nostr.nip46.BunkerClient> needs { Shim, std.sys.Random } {
+    let copy: Option<SecretKey> = SecretKey.from_slice(r.client_key.bytes())
+    let copy = match copy {
+        .Some(sk) => sk,
+        .None => return .None,
+    }
+    let client: Option<nostr.nip46.BunkerClient> = try { .Some(nostr.nip46.new_bunker(move copy, r.target, r.relays.clone())?) } catch {
+        _ => .None,
+    }
+    client
+}
+
+priv fn remote_now_secs() -> i64 needs { std.sys.Clock } {
+    Timestamp.now().secs
+}
+
+pub fn KeySigner.sign_event(ks: KeySigner, mut evt: Event) -> () needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+    match ks.clone() {
+        .Local(secret) => {
+            evt.sign(secret)?
+        }
+        .Remote(r) => {
+            let client = match remote_bunker_client(r.clone()) {
+                .Some(c) => c,
+                .None => fail nostr.nip46.Nip46Error.SignFailed,
+            }
+            let pool = nostr.transport.Pool.new()
+            let err_msg = "unreachable".clone()
+            let signed: bool = try {
+                client.sign_event(mut pool, mut evt, r.timeout_ms, r.config.clone(), nostr.Timestamp { secs: remote_now_secs() })?
+                true
+            } catch {
+                nostr.nip46.Nip46Error.RemoteError { error: msg } => {
+                    err_msg = msg.clone()
+                    false
+                }
+                nostr.nip46.Nip46Error.Timeout => {
+                    err_msg = "timeout".clone()
+                    false
+                }
+                _ => false,
+            }
+            pool.close("nip46")
+            if !signed {
+                fail nostr.nip46.Nip46Error.RemoteError { error: err_msg.clone() }
+            }
+            if evt.pubkey != r.account_pub {
+                fail nostr.nip46.Nip46Error.InvalidSignature
+            }
+        }
+    }
 }
 
 pub fn KeySigner.wipe(mut ks: KeySigner) {
-    ks.secret.wipe()
+    match ks {
+        .Local(secret) => {
+            let copy = secret
+            copy.wipe()
+        }
+        .Remote(r) => {
+            let copy = r.client_key
+            copy.wipe()
+        }
+    }
 }
 
 /// The ECDH shared secret = affine X coordinate (32 bytes, big-endian) of
@@ -214,14 +307,64 @@ pub fn shared_secret_x(pub: PubKey, sk: SecretKey) -> Option<[u8; 32]> needs { S
 
 /// Encrypt a plaintext for `recipient` with the signer's key (Go
 /// `keyer.KeySigner.Encrypt`, conversation keys derived per call here
-/// rather than cached).
-pub fn KeySigner.encrypt(ks: KeySigner, plaintext: str, recipient: PubKey) -> str needs { Shim, std.sys.Random } fails { nostr.nip44.Nip44Error, std.os.Errno } {
-    let ck = nostr.nip44.generate_conversation_key(recipient, ks.secret)?
-    nostr.nip44.encrypt(plaintext, ck, .None)?
+/// rather than cached). A remote signer performs the operation
+/// over NIP-46 instead.
+pub fn KeySigner.encrypt(ks: KeySigner, plaintext: str, recipient: PubKey) -> str needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+    match ks.clone() {
+        .Local(secret) => {
+            let ck = nostr.nip44.generate_conversation_key(recipient, secret)?
+            nostr.nip44.encrypt(plaintext, ck, .None)?
+        }
+        .Remote(r) => {
+            let client = match remote_bunker_client(r.clone()) {
+                .Some(c) => c,
+                .None => fail nostr.nip46.Nip46Error.SignFailed,
+            }
+            let pool = nostr.transport.Pool.new()
+            let err_msg = "unreachable".clone()
+            let encrypted: Option<str> = try { .Some(client.nip44_encrypt(mut pool, recipient, plaintext.clone(), r.timeout_ms, r.config.clone(), nostr.Timestamp { secs: remote_now_secs() })?) } catch {
+                nostr.nip46.Nip46Error.RemoteError { error: msg } => {
+                    err_msg = msg.clone()
+                    .None
+                }
+                _ => .None,
+            }
+            pool.close("nip46")
+            match encrypted {
+                .Some(v) => v,
+                .None => fail nostr.nip46.Nip46Error.RemoteError { error: err_msg.clone() },
+            }
+        }
+    }
 }
 
 /// Decrypt a ciphertext from `sender` (Go `keyer.KeySigner.Decrypt`).
-pub fn KeySigner.decrypt(ks: KeySigner, b64_ciphertext: str, sender: PubKey) -> str needs { Shim } fails { nostr.nip44.Nip44Error } {
-    let ck = nostr.nip44.generate_conversation_key(sender, ks.secret)?
-    nostr.nip44.decrypt(b64_ciphertext, ck)?
+/// A remote signer performs the operation over NIP-46 instead.
+pub fn KeySigner.decrypt(ks: KeySigner, b64_ciphertext: str, sender: PubKey) -> str needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { nostr.nip44.Nip44Error, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+    match ks.clone() {
+        .Local(secret) => {
+            let ck = nostr.nip44.generate_conversation_key(sender, secret)?
+            nostr.nip44.decrypt(b64_ciphertext, ck)?
+        }
+        .Remote(r) => {
+            let client = match remote_bunker_client(r.clone()) {
+                .Some(c) => c,
+                .None => fail nostr.nip46.Nip46Error.SignFailed,
+            }
+            let pool = nostr.transport.Pool.new()
+            let err_msg = "unreachable".clone()
+            let decrypted: Option<str> = try { .Some(client.nip44_decrypt(mut pool, sender, b64_ciphertext.clone(), r.timeout_ms, r.config.clone(), nostr.Timestamp { secs: remote_now_secs() })?) } catch {
+                nostr.nip46.Nip46Error.RemoteError { error: msg } => {
+                    err_msg = msg.clone()
+                    .None
+                }
+                _ => .None,
+            }
+            pool.close("nip46")
+            match decrypted {
+                .Some(v) => v,
+                .None => fail nostr.nip46.Nip46Error.RemoteError { error: err_msg.clone() },
+            }
+        }
+    }
 }
