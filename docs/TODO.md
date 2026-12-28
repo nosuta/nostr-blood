@@ -139,11 +139,15 @@ then transport, then the long tail of NIPs, web last.
 - [x] nip77 negentropy (varint encode/decode guards incl. overflow,
       Abort semantics, vector storage with accumulator fingerprints,
       NEG-* envelopes, pool-driven sync returning want/send id sets).
-- [ ] nip61 (nuts user wallets) and nip60 (Cashu wallet via gonuts):
-      **deferred** (decision: the blind-signature point ops are now
-      reachable via public tweak/combine APIs, but the mint protocol,
-      token formats and wallet state machine are a separate workstream
-      best done after Phase 7 interop, possibly in its own package).
+- [x] nip61 (nuts user wallets) and nip60 (Cashu wallet via gonuts):
+      **dropped from nostr-blood scope** (decided 2026-12-28): no
+      consumer in the Blood stack (concord-blood/blooder do not use
+      Cashu), and gonuts has no Blood equivalent — a port means
+      reimplementing the mint protocol, token formats and wallet state
+      machine (~2.6k lines incl. tests in the Go fork) as a second
+      library. Revisit as its own package (e.g. cashu-blood) if a
+      consumer appears; the EC point ops it needs (tweak/combine via
+      public APIs) are reachable from the shim when that day comes.
 - [x] nipb0 blossom: I/O-free BUD-02 types (BlobDescriptor JSON,
       upload URL, extension table) and BUD-11 auth event/header helpers
       only (HTTP client stays frontend-side, as in the Go fork).
@@ -202,7 +206,7 @@ then transport, then the long tail of NIPs, web last.
       reconnect rework and relay race/cleanup are Go pool/goroutine
       internals (the fork pool already diverges; the Blood shell is
       caller-driven — not ported), nip44/nip11/logging-default commits
-      are cosmetic or N/A, the gonuts bump rides with deferred nip60/61,
+      are cosmetic or N/A, the gonuts bump is moot (nip60/61 dropped, see Phase 5),
       the Pointer hidden-nil removal is unrepresentable in the Blood
       enum, and `57683d4` (nip46 label) is already in the fork. Two
       behavioral fixes were checked against Blood and needed no code
@@ -218,6 +222,11 @@ then transport, then the long tail of NIPs, web last.
 
 ## Open questions
 
-- ECDH route (a)/(b)/(c) above — decide in Phase 3.
-- nip60 scope: full Cashu port, subset, or drop from nostr-blood?
-- Does the pool need the Go fork's EOSE-hint (NIP-67) paths on day one?
+None open as of 2026-12-28. Resolved:
+
+- ECDH route: decided in Phase 3 (public-API tweak-mul variant; see
+  the Phase 3 entry).
+- nip60 scope: dropped from nostr-blood (see the Phase 5 entry).
+- NIP-67 EOSE hints: already ported — `RelayCore` parses the
+  auth/finish/more hints into `RelayOut.Eose.hint` (Phase 4) and
+  `PoolOut.Eose` carries them through the pool; no day-one gap.
