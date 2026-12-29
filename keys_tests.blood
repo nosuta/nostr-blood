@@ -101,7 +101,7 @@ test "pubkey point validation" {
 }
 
 test "key signer signs events" {
-    provide { Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
         let sk = SecretKey.generate()?
         let pk = sk.public_key()
         let signer = KeySigner.new(move sk)
@@ -129,7 +129,7 @@ priv fn rk_client_key() -> SecretKey needs { Shim } {
 }
 
 test "remote signer reports account key and fails against dead relays" {
-    provide { Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
         let account_pub = KeyOne.public_key()
         let signer = KeySigner.remote_bunker(rk_client_key(), account_pub, account_pub, ["ws://127.0.0.1:1".clone()], rk_config(), 300u64)
         assert signer.public_key() == account_pub
@@ -157,7 +157,7 @@ test "remote signer reports account key and fails against dead relays" {
 // (e.g. `nak bunker`) serving KeyOne on BLOOD_LIVE_RELAY with
 // the test client key authorized.
 test "remote signer live round trip" {
-    provide { Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
         let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
         if relay.len() == 0u64 {
             return
@@ -180,5 +180,111 @@ test "remote signer live round trip" {
         assert local.decrypt(cipher, account_pub)? == "for client"
         let local_ct = local.encrypt("for signer".clone(), account_pub)?
         assert signer.decrypt(local_ct, client_pub)? == "for signer"
+    }
+}
+
+/// Test host bridge for KeySigner.Reverse: signs/NIP-44s with a
+/// fixed secret in-process, standing in for the browser
+/// extension (Go's fake extension in devsigner tests).
+priv layer TestReverseSigner: ReverseSigner needs { Shim, std.sys.Random } {
+    let secret: SecretKey = SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000003")
+
+    fn sign_event(_pubkey: PubKey, signable_json: str) -> str fails { ReverseError } {
+        let evt: Event = try { Event.from_json(signable_json.clone())? } catch {
+            _ => fail ReverseError.Failed { message: "stub bridge: bad signable".clone() },
+        }
+        try { evt.sign(secret)?; true } catch {
+            _ => fail ReverseError.Failed { message: "stub bridge: sign failed".clone() },
+        }
+        evt.to_json()
+    }
+
+    fn encrypt(_pubkey: PubKey, plaintext: str, recipient: PubKey) -> str fails { ReverseError } {
+        let ck = try { nostr.nip44.generate_conversation_key(recipient, secret)? } catch {
+            _ => fail ReverseError.Failed { message: "stub bridge: conversation key failed".clone() },
+        }
+        try { nostr.nip44.encrypt(plaintext.clone(), ck, .None)? } catch {
+            _ => fail ReverseError.Failed { message: "stub bridge: encrypt failed".clone() },
+        }
+    }
+
+    fn decrypt(_pubkey: PubKey, ciphertext: str, sender: PubKey) -> str fails { ReverseError } {
+        let ck = try { nostr.nip44.generate_conversation_key(sender, secret)? } catch {
+            _ => fail ReverseError.Failed { message: "stub bridge: conversation key failed".clone() },
+        }
+        try { nostr.nip44.decrypt(ciphertext.clone(), ck)? } catch {
+            _ => fail ReverseError.Failed { message: "stub bridge: decrypt failed".clone() },
+        }
+    }
+}
+
+/// Test bridge that signs with the WRONG key (secret 04 while
+/// the signer reports secret 03's pubkey).
+priv layer WrongKeyReverseSigner: ReverseSigner needs { Shim, std.sys.Random } {
+    let secret: SecretKey = SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000004")
+
+    fn sign_event(_pubkey: PubKey, signable_json: str) -> str fails { ReverseError } {
+        let evt: Event = try { Event.from_json(signable_json.clone())? } catch {
+            _ => fail ReverseError.Failed { message: "stub bridge: bad signable".clone() },
+        }
+        try { evt.sign(secret)?; true } catch {
+            _ => fail ReverseError.Failed { message: "stub bridge: sign failed".clone() },
+        }
+        evt.to_json()
+    }
+
+    fn encrypt(_pubkey: PubKey, _plaintext: str, _recipient: PubKey) -> str fails { ReverseError } {
+        fail ReverseError.Failed { message: "unused".clone() }
+    }
+
+    fn decrypt(_pubkey: PubKey, _ciphertext: str, _sender: PubKey) -> str fails { ReverseError } {
+        fail ReverseError.Failed { message: "unused".clone() }
+    }
+}
+
+test "reverse signer signs and nip44s through the host bridge" {
+    provide { Shim, TestReverseSigner, std.sys.Host, http.DnsLookup } {
+        let secret = SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000003")
+        let pk = secret.public_key()
+        let signer = KeySigner.nip07(pk)
+        assert signer.public_key() == pk
+        let evt = Event.new()
+        evt.kind = KindTextNote
+        evt.created_at = Timestamp { secs: 1700000000i64 }
+        evt.content = "via extension"
+        evt.tags = Tags { items: [Tag { items: ["t", "x"] }] }
+        signer.sign_event(mut evt)?
+        assert evt.pubkey == pk
+        assert evt.check_id()
+        assert evt.verify_id_and_signature()
+        let bob = SecretKey.generate()?
+        let ct = signer.encrypt("secret hello", bob.public_key())?
+        assert ct.len() > 0u64
+        let pt = signer.decrypt(ct.clone(), bob.public_key())?
+        assert pt == "secret hello"
+    }
+}
+
+test "reverse signer without a host bridge fails" {
+    provide { ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
+        let signer = KeySigner.nip07(KeyOne.public_key())
+        assert signer.public_key() == KeyOne.public_key()
+        let evt = Event.new()
+        evt.content = "unsigned"
+        let failed: bool = try { signer.sign_event(mut evt)?; false } catch { _ => true }
+        assert failed
+        assert evt.sig == ZeroSig
+    }
+}
+
+test "reverse signer rejects a signature from a different key" {
+    provide { Shim, WrongKeyReverseSigner, std.sys.Host, http.DnsLookup } {
+        let pk = SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000003").public_key()
+        let signer = KeySigner.nip07(pk)
+        let evt = Event.new()
+        evt.content = "wrong key"
+        let failed: bool = try { signer.sign_event(mut evt)?; false } catch { _ => true }
+        assert failed
+        assert evt.sig == ZeroSig
     }
 }

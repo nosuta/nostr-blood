@@ -189,6 +189,53 @@ pub struct RemoteSigner {
     pub timeout_ms: u64,
 }
 
+/// A host-bridged signer identity (Go `nip07Keyer`): the secret
+/// never leaves the host (a browser NIP-07 extension), and every
+/// signature / NIP-44 operation round-trips through the
+/// ReverseSigner service below. Only the public key is held.
+pub struct Nip07Signer {
+    pub pubkey: PubKey,
+}
+
+/// Failures of the host ReverseSigner bridge.
+@derive(Eq, Show)
+pub enum ReverseError {
+    /// No host bridge is wired (the default layer, or the host
+    /// has no stored reverse-call context yet).
+    Unavailable,
+    /// The host bridge ran but the operation failed (extension
+    /// missing/locked/denied, reply lost, ...).
+    Failed { message: str },
+}
+
+/// Host bridge behind KeySigner.Reverse (Go: the
+/// Nip07ReverseService reverse calls). The host provides the real
+/// layer (nosuta's Nip07ReverseSigner reverse-calls Dart); the
+/// default layer fails every op Unavailable so engine code can
+/// declare the need unconditionally. sign_event takes the
+/// NIP-07 signable JSON (kind/content/tags/created_at) and
+/// returns the extension's signed event JSON.
+pub shareable service ReverseSigner default ReverseSignerUnavailable {
+    fn sign_event(pubkey: PubKey, signable_json: str) -> str fails { ReverseError }
+    fn encrypt(pubkey: PubKey, plaintext: str, recipient: PubKey) -> str fails { ReverseError }
+    fn decrypt(pubkey: PubKey, ciphertext: str, sender: PubKey) -> str fails { ReverseError }
+}
+
+/// Default ReverseSigner layer: no host bridge wired.
+pub layer ReverseSignerUnavailable: ReverseSigner {
+    fn sign_event(_pubkey: PubKey, _signable_json: str) -> str fails { ReverseError } {
+        fail ReverseError.Unavailable
+    }
+
+    fn encrypt(_pubkey: PubKey, _plaintext: str, _recipient: PubKey) -> str fails { ReverseError } {
+        fail ReverseError.Unavailable
+    }
+
+    fn decrypt(_pubkey: PubKey, _ciphertext: str, _sender: PubKey) -> str fails { ReverseError } {
+        fail ReverseError.Unavailable
+    }
+}
+
 /// A signer (Go `keyer.KeySigner`): either a local secret
 /// held in memory, or a NIP-46 remote signer reached over
 /// relays. Remote operations open a short-lived pool per
@@ -198,6 +245,7 @@ pub struct RemoteSigner {
 pub enum KeySigner {
     Local(SecretKey),
     Remote(RemoteSigner),
+    Reverse(Nip07Signer),
 }
 
 pub fn KeySigner.new(move secret: SecretKey) -> KeySigner {
@@ -218,10 +266,18 @@ pub fn KeySigner.remote_bunker(move client_key: SecretKey, target: PubKey, accou
     })
 }
 
+/// A host-bridged (NIP-07) signer reporting `pubkey` as its
+/// public key (Go `nip07Keyer`): signing and NIP-44 go through
+/// the host ReverseSigner service.
+pub fn KeySigner.nip07(pubkey: PubKey) -> KeySigner {
+    .Reverse(Nip07Signer { pubkey: pubkey })
+}
+
 pub fn KeySigner.public_key(ks: KeySigner) -> PubKey needs { Shim } {
     match ks.clone() {
         .Local(secret) => secret.public_key(),
         .Remote(r) => r.account_pub,
+        .Reverse(s) => s.pubkey,
     }
 }
 
@@ -241,7 +297,7 @@ priv fn remote_now_secs() -> i64 needs { std.sys.Clock } {
     Timestamp.now().secs
 }
 
-pub fn KeySigner.sign_event(ks: KeySigner, mut evt: Event) -> () needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn KeySigner.sign_event(ks: KeySigner, mut evt: Event) -> () needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, ReverseSigner } fails { std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     match ks.clone() {
         .Local(secret) => {
             evt.sign(secret)?
@@ -275,7 +331,71 @@ pub fn KeySigner.sign_event(ks: KeySigner, mut evt: Event) -> () needs { Shim, s
                 fail nostr.nip46.Nip46Error.InvalidSignature
             }
         }
+        .Reverse(s) => {
+            // Go nip07Keyer.SignEvent: send the signable template
+            // to the extension, then install and re-verify the
+            // returned id/pubkey/sig so a misbehaving extension
+            // cannot inject an event under another identity.
+            let signable = nip07_signable_json(evt)
+            let signed_json: str = try { ReverseSigner.sign_event(s.pubkey, signable)? } catch {
+                ReverseError.Unavailable => fail nostr.nip46.Nip46Error.SignFailed,
+                ReverseError.Failed { message } => fail nostr.nip46.Nip46Error.RemoteError { error: message.clone() },
+            }
+            if signed_json.len() == 0u64 {
+                fail nostr.nip46.Nip46Error.RemoteError { error: "nip07: sign: extension returned no event (extension missing, locked, or request denied)".clone() }
+            }
+            let parsed: Event = try { Event.from_json(signed_json.clone())? } catch {
+                _ => fail std.Malformed { at: 0 },
+            }
+            if parsed.pubkey != s.pubkey {
+                fail nostr.nip46.Nip46Error.RemoteError { error: "nip07: extension signed with a different key".clone() }
+            }
+            evt.pubkey = parsed.pubkey
+            evt.kind = parsed.kind
+            evt.content = parsed.content.clone()
+            evt.tags = parsed.tags.clone()
+            evt.id = parsed.id
+            evt.sig = parsed.sig
+            if !evt.verify_id_and_signature() {
+                fail nostr.nip46.Nip46Error.InvalidSignature
+            }
+        }
     }
+}
+
+/// The NIP-07 signable template JSON (Go `nip07Signable`):
+/// kind/content/tags/created_at, tags always an array so
+/// nostr-tools' validateEvent accepts the template.
+priv fn nip07_signable_json(evt: Event) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + evt.content.len())
+    out.push_str("{\"kind\":")
+    out.push_u64(evt.kind.v.to_u64())
+    out.push_str(",\"content\":")
+    escape_json_marshal_string(mut out, evt.content.clone())
+    out.push_str(",\"tags\":[")
+    let first_tag = true
+    for tag in evt.tags.items {
+        if first_tag {
+            first_tag = false
+        } else {
+            out.push_byte(44u8)
+        }
+        out.push_byte(91u8)
+        let first_item = true
+        for item in tag.items {
+            if first_item {
+                first_item = false
+            } else {
+                out.push_byte(44u8)
+            }
+            escape_json_marshal_string(mut out, item)
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str("],\"created_at\":")
+    out.push_i64(evt.created_at.secs)
+    out.push_byte(125u8)
+    bytes_to_owned_str(out)
 }
 
 pub fn KeySigner.wipe(mut ks: KeySigner) {
@@ -288,6 +408,7 @@ pub fn KeySigner.wipe(mut ks: KeySigner) {
             let copy = r.client_key
             copy.wipe()
         }
+        .Reverse(_s) => {}
     }
 }
 
@@ -309,7 +430,7 @@ pub fn shared_secret_x(pub: PubKey, sk: SecretKey) -> Option<[u8; 32]> needs { S
 /// `keyer.KeySigner.Encrypt`, conversation keys derived per call here
 /// rather than cached). A remote signer performs the operation
 /// over NIP-46 instead.
-pub fn KeySigner.encrypt(ks: KeySigner, plaintext: str, recipient: PubKey) -> str needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn KeySigner.encrypt(ks: KeySigner, plaintext: str, recipient: PubKey) -> str needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, ReverseSigner } fails { nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     match ks.clone() {
         .Local(secret) => {
             let ck = nostr.nip44.generate_conversation_key(recipient, secret)?
@@ -335,12 +456,22 @@ pub fn KeySigner.encrypt(ks: KeySigner, plaintext: str, recipient: PubKey) -> st
                 .None => fail nostr.nip46.Nip46Error.RemoteError { error: err_msg.clone() },
             }
         }
+        .Reverse(s) => {
+            let ct: str = try { ReverseSigner.encrypt(s.pubkey, plaintext.clone(), recipient)? } catch {
+                ReverseError.Unavailable => fail nostr.nip46.Nip46Error.SignFailed,
+                ReverseError.Failed { message } => fail nostr.nip46.Nip46Error.RemoteError { error: message.clone() },
+            }
+            if ct.len() == 0u64 {
+                fail nostr.nip46.Nip46Error.RemoteError { error: "nip07: encrypt: extension returned no ciphertext (nip44.encrypt missing, denied, or rejected)".clone() }
+            }
+            ct
+        }
     }
 }
 
 /// Decrypt a ciphertext from `sender` (Go `keyer.KeySigner.Decrypt`).
 /// A remote signer performs the operation over NIP-46 instead.
-pub fn KeySigner.decrypt(ks: KeySigner, b64_ciphertext: str, sender: PubKey) -> str needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { nostr.nip44.Nip44Error, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn KeySigner.decrypt(ks: KeySigner, b64_ciphertext: str, sender: PubKey) -> str needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, ReverseSigner } fails { nostr.nip44.Nip44Error, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     match ks.clone() {
         .Local(secret) => {
             let ck = nostr.nip44.generate_conversation_key(sender, secret)?
@@ -365,6 +496,16 @@ pub fn KeySigner.decrypt(ks: KeySigner, b64_ciphertext: str, sender: PubKey) -> 
                 .Some(v) => v,
                 .None => fail nostr.nip46.Nip46Error.RemoteError { error: err_msg.clone() },
             }
+        }
+        .Reverse(s) => {
+            let pt: str = try { ReverseSigner.decrypt(s.pubkey, b64_ciphertext.clone(), sender)? } catch {
+                ReverseError.Unavailable => fail nostr.nip46.Nip46Error.SignFailed,
+                ReverseError.Failed { message } => fail nostr.nip46.Nip46Error.RemoteError { error: message.clone() },
+            }
+            if pt.len() == 0u64 {
+                fail nostr.nip46.Nip46Error.RemoteError { error: "nip07: decrypt: extension returned no plaintext (nip44.decrypt missing, denied, or rejected)".clone() }
+            }
+            pt
         }
     }
 }

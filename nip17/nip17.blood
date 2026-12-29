@@ -6,7 +6,7 @@ namespace nostr.nip17
 /// Build the self-copy and recipient-copy gift-wrapped events for a DM
 /// (Go `nip17.PrepareMessage` without the pool): a kind-14 rumor carrying
 /// the caller's tags plus a "p" tag for the recipient.
-pub fn prepare_message(content: str, tags: nostr.Tags, signer: nostr.KeySigner, recipient: nostr.PubKey) -> (nostr.Event, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup } fails { nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn prepare_message(content: str, tags: nostr.Tags, signer: nostr.KeySigner, recipient: nostr.PubKey) -> (nostr.Event, nostr.Event) needs { nostr.Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let rumor = nostr.Event.new()
     rumor.kind = nostr.KindDirectMessage
     rumor.content = content.clone()

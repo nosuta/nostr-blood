@@ -3,7 +3,7 @@
 namespace nostr.nip59
 
 test "gift wrap round trip" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let alice_sk = nostr.SecretKey.generate()?
         let bob_sk = nostr.SecretKey.generate()?
         let signer = nostr.KeySigner.new(move alice_sk)
@@ -29,7 +29,7 @@ test "gift wrap round trip" {
 }
 
 test "gift unwrap wrong recipient fails" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let alice_sk = nostr.SecretKey.generate()?
         let bob_sk = nostr.SecretKey.generate()?
         let eve_sk = nostr.SecretKey.generate()?
@@ -45,7 +45,7 @@ test "gift unwrap wrong recipient fails" {
 }
 
 test "gift unwrap tampered fails" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.ReverseSignerUnavailable, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let alice_sk = nostr.SecretKey.generate()?
         let bob_sk = nostr.SecretKey.generate()?
         let signer = nostr.KeySigner.new(move alice_sk)
