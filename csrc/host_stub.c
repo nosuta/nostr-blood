@@ -86,4 +86,44 @@ uint64_t host_now_ms(void) {
     return (uint64_t)stub_now_ms;
 }
 
+
+// JsWs (transport/js_ws.blood) native stubs: Pool probes
+// std.sys.Net first and never calls these natively; they fail
+// closed so a stray web-path call cannot hang.
+int64_t host_ws_connect(const char *url, size_t url_len, int64_t timeout_ms) {
+    (void)url;
+    (void)url_len;
+    (void)timeout_ms;
+    return -1;
+}
+
+int32_t host_ws_send(int64_t conn_id, const char *data, size_t len, int64_t timeout_ms) {
+    (void)conn_id;
+    (void)data;
+    (void)len;
+    (void)timeout_ms;
+    return -1;
+}
+
+int64_t host_ws_recv(int64_t conn_id, uint8_t *out, size_t out_cap, int64_t timeout_ms) {
+    (void)conn_id;
+    (void)out;
+    (void)out_cap;
+    (void)timeout_ms;
+    return -1;
+}
+
+int32_t host_ws_ping(int64_t conn_id) {
+    (void)conn_id;
+    return -1;
+}
+
+int32_t host_ws_close(int64_t conn_id, int64_t code, const char *reason, size_t reason_len) {
+    (void)conn_id;
+    (void)code;
+    (void)reason;
+    (void)reason_len;
+    return 0;
+}
+
 #endif /* __wasm32__ */

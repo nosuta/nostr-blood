@@ -13,7 +13,7 @@ pub struct SyncResult {
 /// Synchronize event ids with one relay via NEG-OPEN/NEG-MSG/NEG-CLOSE.
 /// `local_events` seed the local sketch; the caller fetches `want` events
 /// and publishes `send` events afterwards.
-pub fn negentropy_sync(mut pool: nostr.transport.Pool, relay_url: str, filter: nostr.Filter, local_events: Vec<nostr.Event>, config: http.WsDialConfig, timeout_ms: u64) -> SyncResult needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { nostr.transport.RelayError, nostr.nip77.negentropy.Nip77Error } {
+pub fn negentropy_sync(mut pool: nostr.transport.Pool, relay_url: str, filter: nostr.Filter, local_events: Vec<nostr.Event>, config: http.WsDialConfig, timeout_ms: u64) -> SyncResult needs { nostr.transport.JsWs, nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { nostr.transport.RelayError, nostr.nip77.negentropy.Nip77Error } {
     let storage = nostr.nip77.negentropy.storage.vector.Vector.new()
     for evt in local_events {
         storage.insert(evt.created_at, evt.id)

@@ -24,8 +24,20 @@ pub enum RelayError {
 pub struct Pool {
     pub core: nostr.transport.PoolCore,
     conns: Vec<nostr.transport.ConnEntry>,
+    // Web (JsWs) connections by normalized URL; used only when
+    // ws_mode resolves to web (see Pool.connect).
+    web_conns: Vec<nostr.transport.WebConnEntry>,
     auth_key: Option<nostr.SecretKey>,
     pending: Vec<nostr.transport.PoolOut>,
+    // -1 unknown, 0 native sockets, 1 web JsWs link. Probed
+    // lazily at first connect (std.sys.Net fails ENOSYS on wasm).
+    ws_mode: i8,
+}
+
+/// One live JsWs (web) connection: host handle + normalized URL.
+pub struct WebConnEntry {
+    pub url: str,
+    pub conn_id: i64,
 }
 
 /// One live socket and its normalized URL. WsConn is structurally linear,
@@ -36,11 +48,11 @@ pub struct ConnEntry {
 }
 
 pub fn Pool.new() -> Pool {
-    Pool { core: nostr.transport.PoolCore.new(), conns: std.Vec.new_linear(), auth_key: .None, pending: [] }
+    Pool { core: nostr.transport.PoolCore.new(), conns: std.Vec.new_linear(), web_conns: [], auth_key: .None, pending: [], ws_mode: -1i8 }
 }
 
 pub fn Pool.with_auth(move auth_key: nostr.SecretKey) -> Pool {
-    Pool { core: nostr.transport.PoolCore.new(), conns: std.Vec.new_linear(), auth_key: .Some(auth_key), pending: [] }
+    Pool { core: nostr.transport.PoolCore.new(), conns: std.Vec.new_linear(), web_conns: [], auth_key: .Some(auth_key), pending: [], ws_mode: -1i8 }
 }
 
 pub fn Pool.is_connected(pool: Pool, url: str) -> bool {
@@ -96,10 +108,42 @@ priv fn Pool.put_conn(mut pool: Pool, url: str, move conn: http.WsConn) {
     pool.conns.push_linear(nostr.transport.ConnEntry { url: nostr.normalize_url(url), conn: move conn })
 }
 
+priv fn Pool.web_conn_index(pool: Pool, nm: str) -> Option<u64> {
+    for i in 0..pool.web_conns.len() {
+        if pool.web_conns[i].url == nm {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Pool.take_web_conn(mut pool: Pool, idx: u64) -> nostr.transport.WebConnEntry {
+    let entry = try { pool.web_conns.remove(idx)? } catch {
+        std.NotFound { .. } => nostr.transport.WebConnEntry { url: "".clone(), conn_id: -1i64 },
+    }
+    entry
+}
+
+/// True when std.sys.Net can create a socket (native). WASM's Net
+/// fails ENOSYS, which selects the JsWs web link instead.
+priv fn net_available() -> bool needs { std.sys.Net } {
+    let fd = try { std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Stream)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let _closed = try { std.sys.Net.close(move fd)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    true
+}
+
+priv fn is_cleartext_ws(nm: str) -> bool {
+    nm.len() >= 5u64 && nm[0u64..5u64] == "ws://"
+}
+
 /// Ensure a connection to `url` (Go `EnsureRelay`): dials when needed,
 /// honors cooldowns, and penalizes failures. Returns false when the relay
 /// is cooling down or the dial failed.
-pub fn Pool.connect(mut pool: Pool, url: str, headers: Vec<(str, str)>, config: http.WsDialConfig) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub fn Pool.connect(mut pool: Pool, url: str, headers: Vec<(str, str)>, config: http.WsDialConfig) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, nostr.transport.JsWs } {
     let nm = nostr.normalize_url(url)
     if nm == "" {
         return false
@@ -108,6 +152,35 @@ pub fn Pool.connect(mut pool: Pool, url: str, headers: Vec<(str, str)>, config: 
         .Existing => return true,
         .CoolingDown { .. } => return false,
         .NeedConnect => {},
+    }
+    // Web (wasm): std.sys.Net is a stub, so speak message-level
+    // WebSocket through the JS host instead (headers cannot be
+    // set by the browser WebSocket and are dropped, as are the
+    // TLS-root settings — the browser terminates TLS).
+    let web: bool = match pool.ws_mode {
+        -1i8 => {
+            let w = !net_available()
+            pool.ws_mode = if w { 1i8 } else { 0i8 }
+            w
+        },
+        1i8 => true,
+        _ => false,
+    }
+    if web {
+        if is_cleartext_ws(nm.clone()) && !config.allow_insecure {
+            pool.core.penalize(nm, now_ms())
+            return false
+        }
+        let conn_id = JsWs.connect(nm.clone(), config.connect_timeout_ms.to_i64())
+        if conn_id < 0i64 {
+            pool.core.penalize(nm, now_ms())
+            return false
+        }
+        let core = nostr.transport.RelayCore.new(nm.clone())
+        core.mark_open(now_ms())
+        pool.core.attach(move core)
+        pool.web_conns.push(nostr.transport.WebConnEntry { url: nm, conn_id })
+        return true
     }
     let has_ua = false
     for h in headers {
@@ -150,8 +223,20 @@ priv fn lower_str(s: str) -> str {
     }
 }
 
-priv fn Pool.send_text_to(mut pool: Pool, url: str, text: str, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn Pool.send_text_to(mut pool: Pool, url: str, text: str, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } {
     let nm = nostr.normalize_url(url)
+    if pool.web_conn_index(nm.clone()) is .Some(idx) {
+        let entry = pool.web_conns[idx].clone()
+        if JsWs.send(entry.conn_id, text.clone(), timeout_ms.to_i64()) == 0i32 {
+            return true
+        }
+        pool.take_web_conn(idx)
+        let outs = pool.core.connection_lost(nm, "write failed")
+        for o in move outs {
+            pool.pending.push(o)
+        }
+        return false
+    }
     let conn = match pool.take_conn(nm) {
         .Some(c) => c,
         .None => return false,
@@ -172,8 +257,20 @@ priv fn Pool.send_text_to(mut pool: Pool, url: str, text: str, timeout_ms: u64) 
     }
 }
 
-priv fn Pool.send_ping_to(mut pool: Pool, url: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn Pool.send_ping_to(mut pool: Pool, url: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } {
     let nm = nostr.normalize_url(url)
+    if pool.web_conn_index(nm.clone()) is .Some(idx) {
+        let entry = pool.web_conns[idx].clone()
+        if JsWs.ping(entry.conn_id) == 0i32 {
+            return true
+        }
+        pool.take_web_conn(idx)
+        let outs = pool.core.connection_lost(nm, "ping failed")
+        for o in move outs {
+            pool.pending.push(o)
+        }
+        return false
+    }
     let conn = match pool.take_conn(nm) {
         .Some(c) => c,
         .None => return false,
@@ -194,8 +291,13 @@ priv fn Pool.send_ping_to(mut pool: Pool, url: str) -> bool needs { std.sys.Net,
     }
 }
 
-priv fn Pool.close_conn(mut pool: Pool, url: str, code: u16, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn Pool.close_conn(mut pool: Pool, url: str, code: u16, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } {
     let nm = nostr.normalize_url(url)
+    if pool.web_conn_index(nm.clone()) is .Some(idx) {
+        let entry = pool.take_web_conn(idx)
+        let _rc = JsWs.close(entry.conn_id, code.to_i64(), reason.clone())
+        return
+    }
     let conn = match pool.take_conn(nm) {
         .Some(c) => c,
         .None => return,
@@ -209,7 +311,7 @@ priv fn Pool.close_conn(mut pool: Pool, url: str, code: u16, reason: str) needs 
     conn.close(close, 1000u64)
 }
 
-priv fn Pool.execute_actions(mut pool: Pool, url: str, actions: Vec<nostr.transport.Action>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn Pool.execute_actions(mut pool: Pool, url: str, actions: Vec<nostr.transport.Action>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } {
     for action in actions {
         match action {
             .SendText(text) => { let _sent = pool.send_text_to(url, text, 10000u64); },
@@ -219,7 +321,7 @@ priv fn Pool.execute_actions(mut pool: Pool, url: str, actions: Vec<nostr.transp
     }
 }
 
-priv fn Pool.handle_auth_outs(mut pool: Pool, url: str, outs: Vec<nostr.transport.PoolOut>) -> () needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RelayError } {
+priv fn Pool.handle_auth_outs(mut pool: Pool, url: str, outs: Vec<nostr.transport.PoolOut>) -> () needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } fails { RelayError } {
     if pool.auth_key is .None {
         return
     }
@@ -230,7 +332,7 @@ priv fn Pool.handle_auth_outs(mut pool: Pool, url: str, outs: Vec<nostr.transpor
     }
 }
 
-priv fn Pool.respond_auth(mut pool: Pool, url: str, challenge: str) -> () needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RelayError } {
+priv fn Pool.respond_auth(mut pool: Pool, url: str, challenge: str) -> () needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } fails { RelayError } {
     let sk = match pool.auth_key {
         .Some(k) => k,
         .None => return,
@@ -260,8 +362,53 @@ priv fn Pool.respond_auth(mut pool: Pool, url: str, challenge: str) -> () needs 
 /// Read at most one WebSocket event from `url` (waiting up to
 /// `timeout_ms`), feed it through the cores, run due core actions
 /// (pings, fake EOSE, AUTH replies), and return the translated outs.
-pub fn Pool.pump_url(mut pool: Pool, url: str, timeout_ms: u64) -> Vec<nostr.transport.PoolOut> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RelayError } {
+pub fn Pool.pump_url(mut pool: Pool, url: str, timeout_ms: u64) -> Vec<nostr.transport.PoolOut> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } fails { RelayError } {
     let nm = nostr.normalize_url(url)
+    if pool.web_conn_index(nm.clone()) is .Some(widx) {
+        let wconn = pool.web_conns[widx].clone()
+        let (rc, buf): (i64, Vec<u8>) = loop (cap: u64 = 65536u64) {
+            let out: Vec<u8> = Vec.filled(cap, 0u8)
+            let r = JsWs.recv(wconn.conn_id, mut out.view_of_mut(), timeout_ms.to_i64())
+            if r == -2i64 && cap < 16777216u64 {
+                continue(cap * 2u64)
+            }
+            break (r, out)
+        }
+        if rc > 0i64 {
+            let text = std.text.from_utf8_lossy(buf.view_of()[0u64..rc.to_u64()])
+            let outs = pool.core.feed(nm.clone(), text, now_ms())
+            pool.handle_auth_outs(nm.clone(), outs)?
+            return outs
+        }
+        if rc < 0i64 && rc != -2i64 {
+            pool.take_web_conn(widx)
+            let outs = pool.core.connection_lost(nm, "closed")
+            let result: Vec<nostr.transport.PoolOut> = []
+            for o in move outs {
+                result.push(o)
+            }
+            return result
+        }
+        if rc == 2i64 {
+            pool.core.note_pong(nm.clone())
+        }
+        if rc == -2i64 {
+            pool.take_web_conn(widx)
+            let outs = pool.core.connection_lost(nm, "closed")
+            let result: Vec<nostr.transport.PoolOut> = []
+            for o in move outs {
+                result.push(o)
+            }
+            return result
+        }
+        let (actions, outs) = pool.core.pump_relay(nm.clone(), now_ms())
+        pool.execute_actions(nm.clone(), actions)
+        let result: Vec<nostr.transport.PoolOut> = []
+        for o in move outs {
+            result.push(o)
+        }
+        return result
+    }
     let conn = match pool.take_conn(nm) {
         .Some(c) => c,
         .None => return [],
@@ -324,7 +471,7 @@ pub fn Pool.pump_url(mut pool: Pool, url: str, timeout_ms: u64) -> Vec<nostr.tra
 
 /// Publish an event to several relays, waiting for each OK (Go
 /// `PublishMany`, synchronous form). `timeout_ms` 0 means Go's 7s.
-pub fn Pool.publish(mut pool: Pool, urls: Vec<str>, event: nostr.Event, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.transport.PublishResult> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { RelayError } {
+pub fn Pool.publish(mut pool: Pool, urls: Vec<str>, event: nostr.Event, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.transport.PublishResult> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, nostr.transport.JsWs } fails { RelayError } {
     let results: Vec<nostr.transport.PublishResult> = []
     let pending: Vec<str> = []
     for url in urls {
@@ -406,7 +553,7 @@ priv fn saturating_add3(a: u64, b: u64) -> u64 {
 
 /// Fetch events from several relays until every relay has sent EOSE (or
 /// the deadline passes). Duplicates are removed by the pool core.
-pub fn Pool.fetch(mut pool: Pool, urls: Vec<str>, filter: nostr.Filter, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { RelayError } {
+pub fn Pool.fetch(mut pool: Pool, urls: Vec<str>, filter: nostr.Filter, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, nostr.transport.JsWs } fails { RelayError } {
     let connected_urls: Vec<str> = []
     for url in urls {
         let nm = nostr.normalize_url(url)
@@ -454,7 +601,7 @@ pub fn Pool.fetch(mut pool: Pool, urls: Vec<str>, filter: nostr.Filter, timeout_
 
 /// Open a streaming subscription across relays; returns the pool serial.
 /// Deliveries are read with `poll`.
-pub fn Pool.subscribe(mut pool: Pool, urls: Vec<str>, filter: nostr.Filter, label: str, config: http.WsDialConfig) -> i64 needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub fn Pool.subscribe(mut pool: Pool, urls: Vec<str>, filter: nostr.Filter, label: str, config: http.WsDialConfig) -> i64 needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, nostr.transport.JsWs } {
     let connected_urls: Vec<str> = []
     for url in urls {
         let nm = nostr.normalize_url(url)
@@ -471,7 +618,7 @@ pub fn Pool.subscribe(mut pool: Pool, urls: Vec<str>, filter: nostr.Filter, labe
 
 /// Read pool outs for one subscription (and relay notices/OKs) for up to
 /// `timeout_ms`, pumping every relay the subscription is open on.
-pub fn Pool.poll(mut pool: Pool, pool_serial: i64, timeout_ms: u64) -> Vec<nostr.transport.PoolOut> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RelayError } {
+pub fn Pool.poll(mut pool: Pool, pool_serial: i64, timeout_ms: u64) -> Vec<nostr.transport.PoolOut> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } fails { RelayError } {
     let out: Vec<nostr.transport.PoolOut> = []
     let urls = pool.core.sub_relay_urls(pool_serial)
     let deadline = saturating_add3(now_ms(), timeout_ms)
@@ -490,7 +637,7 @@ pub fn Pool.poll(mut pool: Pool, pool_serial: i64, timeout_ms: u64) -> Vec<nostr
 }
 
 /// Close a subscription everywhere (sends CLOSE frames).
-pub fn Pool.unsubscribe(mut pool: Pool, pool_serial: i64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Pool.unsubscribe(mut pool: Pool, pool_serial: i64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } {
     let closes = pool.core.unsubscribe_actions(pool_serial)
     for pair in closes {
         let _sent = pool.send_text_to(pair.0, pair.1, 10000u64)
@@ -498,7 +645,7 @@ pub fn Pool.unsubscribe(mut pool: Pool, pool_serial: i64) -> () needs { std.sys.
 }
 
 /// Close one relay connection and drop it from the pool.
-pub fn Pool.close_relay(mut pool: Pool, url: str, code: u16, reason: str) -> Vec<nostr.transport.PoolOut> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Pool.close_relay(mut pool: Pool, url: str, code: u16, reason: str) -> Vec<nostr.transport.PoolOut> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } {
     let nm = nostr.normalize_url(url)
     let (actions, outs) = pool.core.close_relay(nm, code, reason)
     pool.execute_actions(nm, actions)
@@ -506,7 +653,7 @@ pub fn Pool.close_relay(mut pool: Pool, url: str, code: u16, reason: str) -> Vec
 }
 
 /// Close every relay connection and clear cooldown penalties.
-pub fn Pool.close(move pool: Pool, reason: str) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Pool.close(move pool: Pool, reason: str) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } {
     let _ = reason
     loop {
         let popped: Option<nostr.transport.ConnEntry> = try { Option.Some(pool.conns.pop_linear()?) } catch {
@@ -520,11 +667,19 @@ pub fn Pool.close(move pool: Pool, reason: str) -> () needs { std.sys.Net, std.s
             .None => break,
         }
     }
+    for i in 0..pool.web_conns.len() {
+        let entry = pool.web_conns[i].clone()
+        let _rc = JsWs.close(entry.conn_id, 1000i64, "".clone())
+    }
     pool.core.clear_all_cooldowns()
     consume_pool(move pool)
 }
 
-priv fn consume_pool(move pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn consume_pool(move pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nostr.transport.JsWs } {
+    for i in 0..pool.web_conns.len() {
+        let entry = pool.web_conns[i].clone()
+        let _rc = JsWs.close(entry.conn_id, 1000i64, "".clone())
+    }
     pool.conns.drain_with { move entry => {
         let nostr.transport.ConnEntry { conn: c, url: _u } = entry
         c.abort()
@@ -533,6 +688,6 @@ priv fn consume_pool(move pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys
 
 /// Send a raw text frame to a connected relay (for non-event protocols
 /// such as NIP-77 NEG-* messages).
-pub fn Pool.send_raw(mut pool: Pool, url: str, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Pool.send_raw(mut pool: Pool, url: str, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nostr.transport.JsWs } {
     pool.send_text_to(url.clone(), text.clone(), 10000u64)
 }

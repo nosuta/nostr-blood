@@ -1,0 +1,31 @@
+// Message-level WebSocket link to the JS host (the web analogue of
+// http.WsConn's byte stream). The host owns the browser WebSocket
+// (handshake, framing, TLS are the browser's); this service moves
+// whole text messages. Implemented by web/worker.js in blooder
+// (host_ws_* imports; the page-side shim owns the sockets and
+// the worker Atomics.wait-polls SharedArrayBuffer inbox slots,
+// so calls block the delivery thread like the reverse-wait
+// does). Natively the C stubs in
+// csrc/host_stub.c return failures and Pool never calls this on
+// native (its connect path probes std.sys.Net first).
+//
+// Return conventions (i64/i32 ABI):
+//   connect: conn handle >= 0, -1 on failure/timeout.
+//   send:    0 accepted, -1 failed.
+//   recv:    >0 = message byte count written to out (one whole
+//            message per call), 0 = timeout (nothing arrived),
+//            2 = synthetic pong (answers a ping; the browser
+//            stack pongs automatically), -1 = closed/failed,
+//            -2 = out too small (message NOT consumed; retry
+//            with a bigger buffer).
+//   ping:    0 accepted, -1 failed (consumed locally by the host).
+//   close:   best effort.
+namespace nostr.transport
+
+shareable extern service JsWs {
+    fn connect(url: [u8], timeout_ms: i64) -> i64 = "host_ws_connect"
+    fn send(conn_id: i64, payload: [u8], timeout_ms: i64) -> i32 = "host_ws_send"
+    fn recv(conn_id: i64, mut out: [u8], timeout_ms: i64) -> i64 = "host_ws_recv"
+    fn ping(conn_id: i64) -> i32 = "host_ws_ping"
+    fn close(conn_id: i64, code: i64, reason: [u8]) -> i32 = "host_ws_close"
+}

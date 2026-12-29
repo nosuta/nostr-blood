@@ -101,7 +101,7 @@ test "pubkey point validation" {
 }
 
 test "key signer signs events" {
-    provide { nostr.ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
         let sk = SecretKey.generate()?
         let pk = sk.public_key()
         let signer = KeySigner.new(move sk)
@@ -129,7 +129,7 @@ priv fn rk_client_key() -> SecretKey needs { Shim } {
 }
 
 test "remote signer reports account key and fails against dead relays" {
-    provide { nostr.ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
         let account_pub = KeyOne.public_key()
         let signer = KeySigner.remote_bunker(rk_client_key(), account_pub, account_pub, ["ws://127.0.0.1:1".clone()], rk_config(), 300u64)
         assert signer.public_key() == account_pub
@@ -157,7 +157,7 @@ test "remote signer reports account key and fails against dead relays" {
 // (e.g. `nak bunker`) serving KeyOne on BLOOD_LIVE_RELAY with
 // the test client key authorized.
 test "remote signer live round trip" {
-    provide { nostr.ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
         let relay = std.sys.Env.var("BLOOD_LIVE_RELAY".clone()) ?? ""
         if relay.len() == 0u64 {
             return
@@ -243,7 +243,7 @@ priv layer WrongKeyReverseSigner: ReverseSigner needs { Shim, std.sys.Random } {
 }
 
 test "reverse signer signs and nip44s through the host bridge" {
-    provide { Shim, TestReverseSigner, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, Shim, TestReverseSigner, std.sys.Host, http.DnsLookup } {
         let secret = SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000003")
         let pk = secret.public_key()
         let signer = KeySigner.nip07(pk)
@@ -266,7 +266,7 @@ test "reverse signer signs and nip44s through the host bridge" {
 }
 
 test "reverse signer without a host bridge fails" {
-    provide { ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, ReverseSignerUnavailable, Shim, std.sys.Host, http.DnsLookup } {
         let signer = KeySigner.nip07(KeyOne.public_key())
         assert signer.public_key() == KeyOne.public_key()
         let evt = Event.new()
@@ -278,7 +278,7 @@ test "reverse signer without a host bridge fails" {
 }
 
 test "reverse signer rejects a signature from a different key" {
-    provide { Shim, WrongKeyReverseSigner, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, Shim, WrongKeyReverseSigner, std.sys.Host, http.DnsLookup } {
         let pk = SecretKey.must_from_hex("0000000000000000000000000000000000000000000000000000000000000003").public_key()
         let signer = KeySigner.nip07(pk)
         let evt = Event.new()

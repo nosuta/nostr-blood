@@ -4,7 +4,7 @@
 namespace nostr.transport
 
 test "live relay smoke opt-in" {
-    provide { nostr.Shim, std.sys.Host, http.DnsLookup } {
+    provide { nostr.transport.JsWs, nostr.Shim, std.sys.Host, http.DnsLookup } {
         let url = std.sys.Env.var("NOSTR_BLOOD_LOCAL_RELAY") ?? ""
         if url == "" {
             return

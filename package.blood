@@ -9,7 +9,7 @@ Package {
         Dep { name: "md", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["shim_pubkey", "shim_pubkey_parse", "shim_pubkey_compressed", "shim_ecdh", "shim_privkey_tweak_add", "shim_schnorr_sign", "shim_schnorr_verify", "spike_check", "host_open", "host_send_text", "host_ping", "host_close", "host_fetch", "host_random", "host_now_ms", "host_stub_reset", "host_stub_log", "host_stub_set_now", "nb_*"]
+        symbols: ["shim_pubkey", "shim_pubkey_parse", "shim_pubkey_compressed", "shim_ecdh", "shim_privkey_tweak_add", "shim_schnorr_sign", "shim_schnorr_verify", "spike_check", "host_open", "host_send_text", "host_ping", "host_close", "host_fetch", "host_random", "host_now_ms", "host_stub_reset", "host_stub_log", "host_stub_set_now", "host_ws_connect", "host_ws_send", "host_ws_recv", "host_ws_ping", "host_ws_close", "nb_*"]
         common: Link {
             c_sources: [
                 "csrc/shim.c",

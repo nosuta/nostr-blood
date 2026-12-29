@@ -297,7 +297,7 @@ priv fn remote_now_secs() -> i64 needs { std.sys.Clock } {
     Timestamp.now().secs
 }
 
-pub fn KeySigner.sign_event(ks: KeySigner, mut evt: Event) -> () needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, ReverseSigner } fails { std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn KeySigner.sign_event(ks: KeySigner, mut evt: Event) -> () needs { nostr.transport.JsWs, Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, ReverseSigner } fails { std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     match ks.clone() {
         .Local(secret) => {
             evt.sign(secret)?
@@ -430,7 +430,7 @@ pub fn shared_secret_x(pub: PubKey, sk: SecretKey) -> Option<[u8; 32]> needs { S
 /// `keyer.KeySigner.Encrypt`, conversation keys derived per call here
 /// rather than cached). A remote signer performs the operation
 /// over NIP-46 instead.
-pub fn KeySigner.encrypt(ks: KeySigner, plaintext: str, recipient: PubKey) -> str needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, ReverseSigner } fails { nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn KeySigner.encrypt(ks: KeySigner, plaintext: str, recipient: PubKey) -> str needs { nostr.transport.JsWs, Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, ReverseSigner } fails { nostr.nip44.Nip44Error, std.os.Errno, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     match ks.clone() {
         .Local(secret) => {
             let ck = nostr.nip44.generate_conversation_key(recipient, secret)?
@@ -471,7 +471,7 @@ pub fn KeySigner.encrypt(ks: KeySigner, plaintext: str, recipient: PubKey) -> st
 
 /// Decrypt a ciphertext from `sender` (Go `keyer.KeySigner.Decrypt`).
 /// A remote signer performs the operation over NIP-46 instead.
-pub fn KeySigner.decrypt(ks: KeySigner, b64_ciphertext: str, sender: PubKey) -> str needs { Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, ReverseSigner } fails { nostr.nip44.Nip44Error, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn KeySigner.decrypt(ks: KeySigner, b64_ciphertext: str, sender: PubKey) -> str needs { nostr.transport.JsWs, Shim, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, http.HostLookup, ReverseSigner } fails { nostr.nip44.Nip44Error, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     match ks.clone() {
         .Local(secret) => {
             let ck = nostr.nip44.generate_conversation_key(sender, secret)?

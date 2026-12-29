@@ -16,7 +16,7 @@ pub enum Nip59Error {
 /// Wrap a rumor for `recipient` (Go `GiftWrap`): seal it to the sender,
 /// then gift-wrap the seal under a fresh random nonce key. The seal and
 /// gift-wrap timestamps are randomized up to 6 hours into the past.
-pub fn gift_wrap(rumor: nostr.Event, recipient: nostr.PubKey, signer: nostr.KeySigner) -> nostr.Event needs { nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
+pub fn gift_wrap(rumor: nostr.Event, recipient: nostr.PubKey, signer: nostr.KeySigner) -> nostr.Event needs { nostr.transport.JsWs, nostr.Shim, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nostr.ReverseSigner } fails { nostr.nip44.Nip44Error, std.os.Errno, std.Malformed, nostr.nip46.Nip46Error, nostr.transport.RelayError } {
     let rumor_owned = rumor.clone()
     rumor_owned.sig = nostr.ZeroSig
     let seal_ct = signer.encrypt(rumor_owned.to_json(), recipient)?
