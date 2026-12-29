@@ -472,7 +472,8 @@ pub fn Pool.pump_url(mut pool: Pool, url: str, timeout_ms: u64) -> Vec<nostr.tra
 /// Publish an event to several relays, waiting for each OK (Go
 /// `PublishMany`, synchronous form). `timeout_ms` 0 means Go's 7s.
 pub fn Pool.publish(mut pool: Pool, urls: Vec<str>, event: nostr.Event, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.transport.PublishResult> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, nostr.transport.JsWs } fails { RelayError } {
-
+    let budget = if timeout_ms == 0u64 { 7000u64 } else { timeout_ms }
+    let deadline = saturating_add3(now_ms(), budget)
     let results: Vec<nostr.transport.PublishResult> = []
     let pending: Vec<str> = []
     for url in urls {
@@ -597,8 +598,6 @@ pub fn Pool.fetch(mut pool: Pool, urls: Vec<str>, filter: nostr.Filter, timeout_
     for pair in actions {
         let _sent = pool.send_text_to(pair.0, pair.1, 10000u64)
     }
-    let budget = if timeout_ms == 0u64 { 7000u64 } else { timeout_ms }
-    let deadline = saturating_add3(now_ms(), budget)
     let finished = false
     while now_ms() < deadline && !finished {
         for url in connected_urls {
