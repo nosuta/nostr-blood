@@ -472,6 +472,7 @@ pub fn Pool.pump_url(mut pool: Pool, url: str, timeout_ms: u64) -> Vec<nostr.tra
 /// Publish an event to several relays, waiting for each OK (Go
 /// `PublishMany`, synchronous form). `timeout_ms` 0 means Go's 7s.
 pub fn Pool.publish(mut pool: Pool, urls: Vec<str>, event: nostr.Event, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.transport.PublishResult> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, nostr.transport.JsWs } fails { RelayError } {
+
     let results: Vec<nostr.transport.PublishResult> = []
     let pending: Vec<str> = []
     for url in urls {
@@ -483,7 +484,8 @@ pub fn Pool.publish(mut pool: Pool, urls: Vec<str>, event: nostr.Event, timeout_
         if dup {
             continue
         }
-        if !pool.connect(nm, [], config) {
+        let (has_budget, connect_cfg) = connect_budget(config, deadline)
+        if !has_budget || !pool.connect(nm, [], connect_cfg) {
             results.push(nostr.transport.PublishResult { relay_url: nm, ok: false, reason: "connect failed" })
             continue
         }
@@ -493,8 +495,6 @@ pub fn Pool.publish(mut pool: Pool, urls: Vec<str>, event: nostr.Event, timeout_
         }
         pending.push(nm)
     }
-    let budget = if timeout_ms == 0u64 { 7000u64 } else { timeout_ms }
-    let deadline = saturating_add3(now_ms(), budget)
     let done_urls: Vec<str> = []
     while now_ms() < deadline {
         for url in pending {
@@ -551,13 +551,41 @@ priv fn saturating_add3(a: u64, b: u64) -> u64 {
     }
 }
 
+/// Per-relay connect budget during fan-out: cap each dial at
+/// 2s and at the operation deadline so one dead relay cannot
+/// eat the whole budget before the rest are tried (web
+/// connects to unreachable hosts hang to the cap; native
+/// fails fast). Returns (false, cfg) when the deadline has
+/// already passed.
+priv fn connect_budget(config: http.WsDialConfig, deadline: u64) -> (bool, http.WsDialConfig) {
+    let now = now_ms()
+    if now >= deadline {
+        return (false, config)
+    }
+    let remain = deadline - now
+    let cfg = config.clone()
+    if cfg.connect_timeout_ms > remain {
+        cfg.connect_timeout_ms = remain
+    }
+    if cfg.connect_timeout_ms > 2000u64 {
+        cfg.connect_timeout_ms = 2000u64
+    }
+    (true, cfg)
+}
+
 /// Fetch events from several relays until every relay has sent EOSE (or
 /// the deadline passes). Duplicates are removed by the pool core.
 pub fn Pool.fetch(mut pool: Pool, urls: Vec<str>, filter: nostr.Filter, timeout_ms: u64, config: http.WsDialConfig) -> Vec<nostr.Event> needs { nostr.Shim, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, nostr.transport.JsWs } fails { RelayError } {
+    let budget = if timeout_ms == 0u64 { 7000u64 } else { timeout_ms }
+    let deadline = saturating_add3(now_ms(), budget)
     let connected_urls: Vec<str> = []
     for url in urls {
         let nm = nostr.normalize_url(url)
-        if pool.connect(nm, [], config) {
+        let (has_budget, connect_cfg) = connect_budget(config, deadline)
+        if !has_budget {
+            break
+        }
+        if pool.connect(nm, [], connect_cfg) {
             connected_urls.push(nm)
         }
     }
