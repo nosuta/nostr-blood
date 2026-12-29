@@ -558,7 +558,7 @@ priv fn saturating_add3(a: u64, b: u64) -> u64 {
 /// connects to unreachable hosts hang to the cap; native
 /// fails fast). Returns (false, cfg) when the deadline has
 /// already passed.
-priv fn connect_budget(config: http.WsDialConfig, deadline: u64) -> (bool, http.WsDialConfig) {
+priv fn connect_budget(config: http.WsDialConfig, deadline: u64) -> (bool, http.WsDialConfig) needs { std.sys.Clock } {
     let now = now_ms()
     if now >= deadline {
         return (false, config)
